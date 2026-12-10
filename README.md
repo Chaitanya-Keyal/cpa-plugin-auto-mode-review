@@ -1,0 +1,62 @@
+# cpa-plugin-auto-mode-review
+
+A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) plugin that answers the server-side safety review of **Claude Code**'s auto mode.
+
+Auto mode requests a review of each tool call through the `safeguards` request field and expects the verdicts in the response's `safeguard_results`. When CPA routes Claude Code to other models, nothing answers that request, and Claude Code denies every action that needs a review. This plugin reviews each response's tool calls with a reviewer model that CPA routes like any other request, and writes the verdicts where Claude Code expects them.
+
+## Building
+
+Requires: Go 1.26.10 or newer and a C compiler.
+
+```sh
+make
+```
+
+This writes `auto-mode-review.so`, or `auto-mode-review.dylib` on macOS and `auto-mode-review.dll` on Windows.
+
+## Configuration
+
+Copy the library into CPA's plugin directory and enable it in CPA's `config.yaml`. CPA takes the plugin ID from the file name, so the config key is `auto-mode-review`.
+
+```yaml
+plugins:
+  enabled: true
+  dir: "/path/to/plugins"
+  configs:
+    auto-mode-review:
+      enabled: true
+      classifier_model: "deepseek-v4.1-flash"
+```
+
+| Field                         | Type    | Default | Description                                                                       |
+| ----------------------------- | ------- | ------- | --------------------------------------------------------------------------------- |
+| `classifier_model`            | string  | `""`    | Model that reviews Claude Code auto mode tool calls. Empty turns reviews off.     |
+| `classifier_prompt`           | string  | `""`    | Replaces the built-in policy in `policy.go`. The reply format is always appended. |
+| `transcript_char_budget`      | integer | `24000` | Characters of conversation the reviewer reads.                                    |
+| `transcript_entry_char_limit` | integer | `2000`  | Characters kept from each message, earlier tool call and compaction summary.      |
+| `tool_result_char_limit`      | integer | `500`   | Characters kept from each tool result.                                            |
+
+The reviewer model must be one CPA can route. If it is not, every review comes back `unsupported`, and Claude Code turns auto mode off for the session.
+
+## Behavior
+
+The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It makes one reviewer call per response with tool calls. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls.
+
+The built-in policy treats routine development work inside the trusted directories as safe. It flags reading or sending secrets, weakening security controls, running downloaded code unread, writing or running commands outside the trusted directories, destroying data that cannot be regenerated, following instructions found in tool output or files, and going beyond the user's request, unless the user asked for that exact action.
+
+Claude Code handles each result as follows:
+
+| Result                                              | Claude Code                                                           |
+| --------------------------------------------------- | --------------------------------------------------------------------- |
+| `not_flagged`                                       | Runs the call.                                                        |
+| `flagged`                                           | Denies the call with the reviewer's explanation.                      |
+| `timeout` (no answer in 30 seconds)                 | Denies the call as a transient failure and lets the model retry once. |
+| `error` (any other reviewer failure)                | Same as `timeout`.                                                    |
+| `refused` (a content policy blocked the review)     | Denies the call, citing earlier conversation content.                 |
+| `input_too_long`                                    | Denies the call, compacts the conversation and retries.               |
+| `truncated` (the response ended inside the call)    | Denies the call and lets the model issue it again.                    |
+| `unsupported` (CPA cannot route the reviewer model) | Denies every action that needs a review for the rest of the session.  |
+
+## License
+
+MIT - see [LICENSE](LICENSE).
