@@ -277,7 +277,7 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             pluginName,
-			Version:          "0.2.0",
+			Version:          "0.2.1",
 			Author:           "Logan Russell",
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
@@ -539,12 +539,13 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 	}
 	out := map[string]verdict{}
 	pending := uses
+	prevText := ""
 	var reply, origReply []byte
 	var errCall error
 	callReason := ""
 	rescued := false
 	for attempt := 0; ; attempt++ {
-		reply, errCall = r.call(pending, callbackID, deadline)
+		reply, errCall = r.call(pending, callbackID, deadline, prevText)
 		if attempt == 0 {
 			origReply = reply
 		}
@@ -582,6 +583,7 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 		}
 		pending = next
 		rescued = true
+		prevText = text
 	}
 	evaluated := 0
 	for _, use := range uses {
@@ -623,13 +625,17 @@ func parseVerdicts(text string) (map[string]json.RawMessage, bool) {
 	return verdicts, repaired
 }
 
-func (r *review) call(uses []*toolUse, callbackID string, deadline time.Time) ([]byte, error) {
+func (r *review) call(uses []*toolUse, callbackID string, deadline time.Time, prevText string) ([]byte, error) {
 	system := policyPrompt + "\n\n" + replyFormatPrompt
 	if r.cfg.ClassifierPrompt != "" {
 		system = r.cfg.ClassifierPrompt + "\n\n" + replyFormatPrompt
 	}
 	user := "Agent environment:\n" + r.context + "\n\nConversation so far, one JSON line per turn:\n" + r.transcript +
 		"\n\nTool calls to classify:\n" + encode(uses)
+	if prevText != "" {
+		user += "\n\nYour last reply failed output validation.\n" + replyFormatPrompt +
+			"\nAnswer only the ids listed above; any other id below is already settled. Do not copy the shape of the reply below:\n" + prevText
+	}
 	body := encode(map[string]any{
 		"model":      r.cfg.ClassifierModel,
 		"messages":   []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}},

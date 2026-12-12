@@ -266,6 +266,8 @@ func callIDs(t *testing.T, fake *fakeReviewer, i int) []string {
 	if !ok {
 		t.Fatalf("reviewer prompt has no calls section: %q", body.Messages[1].Content)
 	}
+	// A retry appends the correction after the calls; the compact array is one line.
+	calls, _, _ = strings.Cut(calls, "\n\n")
 	var rc []reviewedCall
 	decode(t, []byte(calls), &rc)
 	ids := make([]string, len(rc))
@@ -1113,6 +1115,31 @@ func TestRetryReasksOnlyUnresolvedCalls(t *testing.T) {
 				t.Fatalf("retry calls = %v, want %v", ids, tc.retry)
 			}
 		})
+	}
+}
+
+func TestRetryQuotesTheUnusableReply(t *testing.T) {
+	first := `{"verdicts": {"call_ls": "false", "explanation": "routine development work"}}`
+	second := answer(t, `{"verdicts": {"call_ls": {"flagged": false}, "call_curl": {"flagged": true, "explanation": "x"}}}`)
+	fake, body := interceptSequence(t, withReviewer, []reviewerScript{answer(t, first), second}, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": flagged("x")})
+	if len(fake.requests) != 2 {
+		t.Fatalf("reviewer calls = %d, want 2", len(fake.requests))
+	}
+	prompt := func(i int) string {
+		var sent struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		decode(t, fake.requests[i].Body, &sent)
+		return sent.Messages[1].Content
+	}
+	if strings.Contains(prompt(0), "Your last reply failed output validation.") {
+		t.Fatalf("first attempt carries the correction: %q", prompt(0))
+	}
+	if !strings.Contains(prompt(1), replyFormatPrompt) || !strings.Contains(prompt(1), "Answer only the ids listed above; any other id below is already settled. Do not copy the shape of the reply below:\n"+first) {
+		t.Fatalf("retry does not restate the format and quote the unusable reply: %q", prompt(1))
 	}
 }
 
