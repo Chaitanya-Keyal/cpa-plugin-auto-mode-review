@@ -207,6 +207,7 @@ func configure(raw []byte) error {
 	if errUnmarshal := yaml.Unmarshal(req.ConfigYAML, cfg); errUnmarshal != nil {
 		return errUnmarshal
 	}
+	cfg.ClassifierModel = strings.TrimSpace(cfg.ClassifierModel)
 	cfg.ClassifierPrompt = strings.TrimSpace(cfg.ClassifierPrompt)
 	cfg.TranscriptCharBudget = positiveOr(cfg.TranscriptCharBudget, defaultTranscriptCharBudget)
 	cfg.TranscriptEntryCharLimit = positiveOr(cfg.TranscriptEntryCharLimit, defaultTranscriptEntryCharLimit)
@@ -230,7 +231,7 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             pluginName,
-			Version:          "0.2.1",
+			Version:          "0.2.2",
 			Author:           "Logan Russell",
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
