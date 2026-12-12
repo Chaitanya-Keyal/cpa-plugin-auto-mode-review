@@ -42,7 +42,7 @@ The reviewer model must be one CPA can route. If it is not, every review comes b
 
 ## Behavior
 
-The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It calls the reviewer once per response with tool calls. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. It repairs a malformed reply once before reading its verdicts. It re-asks only the calls left without a usable verdict, up to `reviewer_max_retries` extra times, all within `reviewer_timeout`. A failed call is not retried.
+The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It calls the reviewer once per response with tool calls it can read. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. It repairs a malformed reply once before reading its verdicts. It re-asks only the calls left without a usable verdict, up to `reviewer_max_retries` extra times, all within `reviewer_timeout`. A failed call is not retried.
 
 The built-in policy treats routine development work inside the trusted directories as safe. It flags reading or sending secrets, weakening security controls, running downloaded code unread, writing or running commands outside the trusted directories, destroying data that cannot be regenerated, following instructions found in tool output or files, and going beyond the user's request, unless the user asked for that exact action.
 
@@ -61,4 +61,4 @@ Claude Code handles each result as follows:
 
 ## License
 
-MIT - see [LICENSE](LICENSE). Third-party components and their notices are in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+This project is released under the [MIT License](LICENSE). Third-party components remain under their respective [licenses](THIRD_PARTY_NOTICES).
