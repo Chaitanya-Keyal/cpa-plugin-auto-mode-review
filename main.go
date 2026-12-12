@@ -70,6 +70,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
+	"github.com/kaptinlin/jsonrepair"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
@@ -82,26 +83,29 @@ const (
 	defaultTranscriptCharBudget     = 24000
 	defaultTranscriptEntryCharLimit = 2000
 	defaultToolResultCharLimit      = 500
+	defaultReviewerTimeout          = 30 * time.Second
+	defaultReviewerMaxRetries       = 2
 )
 
 var (
-	reviewerTimeout = 30 * time.Second
-	currentConfig   atomic.Pointer[pluginConfig]
-	streams         sync.Map // RequestID -> *streamState, for streams under review
-	errTimeout      = errors.New("reviewer gave no answer in time")
-	contextKeys     = []string{"permission_mode", "platform", "live_cwd", "home_dir", "trusted_directories", "rules", "auto_mode"}
-	gitStateKeys    = []string{"cwd", "root", "branch", "default_branch", "visibility"}
-	thinkingBlock   = regexp.MustCompile(`(?s)^<(?:think|thinking|budget:thinking)>.*?</(?:think|thinking|budget:thinking)>`)
-	bare429         = regexp.MustCompile(`\b429\b`)
-	rateLimit       = regexp.MustCompile(`rate[\s_\-]*limit`)
+	currentConfig atomic.Pointer[pluginConfig]
+	streams       sync.Map // RequestID -> *streamState
+	errTimeout    = errors.New("reviewer gave no answer in time")
+	contextKeys   = []string{"permission_mode", "platform", "live_cwd", "home_dir", "trusted_directories", "rules", "auto_mode"}
+	gitStateKeys  = []string{"cwd", "root", "branch", "default_branch", "visibility"}
+	thinkingBlock = regexp.MustCompile(`(?s)^<(?:think|thinking|budget:thinking)>.*?</(?:think|thinking|budget:thinking)>`)
+	bare429       = regexp.MustCompile(`\b429\b`)
+	rateLimit     = regexp.MustCompile(`rate[\s_\-]*limit`)
 )
 
 type pluginConfig struct {
-	ClassifierModel          string `yaml:"classifier_model"`
-	ClassifierPrompt         string `yaml:"classifier_prompt"`
-	TranscriptCharBudget     int    `yaml:"transcript_char_budget"`
-	TranscriptEntryCharLimit int    `yaml:"transcript_entry_char_limit"`
-	ToolResultCharLimit      int    `yaml:"tool_result_char_limit"`
+	ClassifierModel          string        `yaml:"classifier_model"`
+	ClassifierPrompt         string        `yaml:"classifier_prompt"`
+	TranscriptCharBudget     int           `yaml:"transcript_char_budget"`
+	TranscriptEntryCharLimit int           `yaml:"transcript_entry_char_limit"`
+	ToolResultCharLimit      int           `yaml:"tool_result_char_limit"`
+	ReviewerTimeout          time.Duration `yaml:"reviewer_timeout"`
+	ReviewerMaxRetries       *int          `yaml:"reviewer_max_retries"`
 }
 
 type providerError struct {
@@ -254,6 +258,9 @@ func configure(raw []byte) error {
 	cfg.TranscriptCharBudget = positiveOr(cfg.TranscriptCharBudget, defaultTranscriptCharBudget)
 	cfg.TranscriptEntryCharLimit = positiveOr(cfg.TranscriptEntryCharLimit, defaultTranscriptEntryCharLimit)
 	cfg.ToolResultCharLimit = positiveOr(cfg.ToolResultCharLimit, defaultToolResultCharLimit)
+	if cfg.ReviewerTimeout <= 0 {
+		cfg.ReviewerTimeout = defaultReviewerTimeout
+	}
 	currentConfig.Store(cfg)
 	return nil
 }
@@ -270,7 +277,7 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             pluginName,
-			Version:          "0.1.0",
+			Version:          "0.2.0",
 			Author:           "Logan Russell",
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
@@ -279,6 +286,8 @@ func pluginRegistration() registration {
 				{Name: "transcript_char_budget", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultTranscriptCharBudget, Description: "Characters of conversation the reviewer reads."},
 				{Name: "transcript_entry_char_limit", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultTranscriptEntryCharLimit, Description: "Characters kept from each message, earlier tool call and compaction summary."},
 				{Name: "tool_result_char_limit", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultToolResultCharLimit, Description: "Characters kept from each tool result."},
+				{Name: "reviewer_timeout", Type: pluginapi.ConfigFieldTypeString, Default: defaultReviewerTimeout.String(), Description: "Wall-clock budget for one review, including retries."},
+				{Name: "reviewer_max_retries", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultReviewerMaxRetries, Description: "Extra reviewer attempts. 0 disables retry."},
 			},
 		},
 	}
@@ -382,8 +391,7 @@ func messageLines(message claudeMessage, entryLimit, resultLimit int) []transcri
 	return lines
 }
 
-// textLine keeps the head of other roles' text and both ends of a user message, which counts as the user's
-// own unless it is a Claude Code reminder.
+// A Claude Code reminder is not the user's own words, so it does not get the user's share of the budget.
 func textLine(role, text string, limit int) transcriptLine {
 	if role != "user" {
 		return newLine(map[string]string{role: clipped(text, limit)}, false)
@@ -407,7 +415,6 @@ func clipped(text string, limit int) string {
 	return text
 }
 
-// contentText is a string content, or the text of its parts.
 func contentText(content json.RawMessage) string {
 	var text string
 	if json.Unmarshal(content, &text) == nil {
@@ -498,7 +505,7 @@ func texts(lines []transcriptLine) []string {
 	return out
 }
 
-// results returns the safeguard_results array for the response's tool calls; truncated calls are never reviewed.
+// results returns the safeguard_results array; truncated calls are never reviewed.
 func (r *review) results(uses []*toolUse, callbackID string) string {
 	var complete []*toolUse
 	for _, use := range uses {
@@ -525,38 +532,98 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 
 // verdicts asks the reviewer about the complete calls; served is false when CPA cannot route the reviewer model.
 func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdict, bool) {
-	reason := ""
-	reply, errCall := r.call(uses, callbackID)
-	if errCall != nil {
-		if reason = failureReason(errCall); reason == "" {
-			logWarning(callbackID, "auto mode reviewer is not served by this proxy", r.cfg.ClassifierModel, errCall)
-			return nil, false
-		}
+	deadline := time.Now().Add(r.cfg.ReviewerTimeout)
+	maxRetries := defaultReviewerMaxRetries
+	if r.cfg.ReviewerMaxRetries != nil {
+		maxRetries = *r.cfg.ReviewerMaxRetries
 	}
-	text := ""
-	if reason == "" {
-		text, reason = replyText(reply)
-	}
-	start, end := strings.Index(text, "{"), strings.LastIndex(text, "}")
-	var parsed, verdicts map[string]json.RawMessage
-	if reason == "" && (start < 0 || end <= start || json.Unmarshal([]byte(text[start:end+1]), &parsed) != nil) {
-		reason = "error"
-	}
-	_ = json.Unmarshal(parsed["verdicts"], &verdicts)
 	out := map[string]verdict{}
+	pending := uses
+	var reply, origReply []byte
+	var errCall error
+	callReason := ""
+	rescued := false
+	for attempt := 0; ; attempt++ {
+		reply, errCall = r.call(pending, callbackID, deadline)
+		if attempt == 0 {
+			origReply = reply
+		}
+		callReason = ""
+		if errCall != nil {
+			if callReason = failureReason(errCall); callReason == "" {
+				if attempt == 0 {
+					logWarning(callbackID, "auto mode reviewer is not served by this proxy", r.cfg.ClassifierModel, errCall, nil)
+					return nil, false
+				}
+				// A retry that cannot route the model keeps the verdicts already evaluated instead of answering unsupported.
+				break
+			}
+		}
+		text := ""
+		if callReason == "" {
+			text, callReason = replyText(reply)
+		}
+		verdicts, repaired := parseVerdicts(text)
+		rescued = rescued || repaired
+		var next []*toolUse
+		for _, use := range pending {
+			if callReason != "" {
+				out[use.ID] = unavailable(callReason)
+			} else {
+				out[use.ID] = verdictFor(verdicts[use.ID])
+			}
+			if out[use.ID].Type != "evaluated" {
+				next = append(next, use)
+			}
+		}
+		// Retry only when the call succeeded but left calls without a usable verdict.
+		if len(next) == 0 || callReason != "" || attempt >= maxRetries || !time.Now().Before(deadline) {
+			break
+		}
+		pending = next
+		rescued = true
+	}
+	evaluated := 0
 	for _, use := range uses {
-		out[use.ID] = unavailable(reason)
-		if reason == "" {
-			out[use.ID] = verdictFor(verdicts[use.ID])
+		if out[use.ID].Type == "evaluated" {
+			evaluated++
 		}
 	}
-	if reason != "" {
-		logWarning(callbackID, "auto mode reviewer gave no verdicts: "+reason, r.cfg.ClassifierModel, errCall)
+	switch {
+	case evaluated == 0:
+		reason := callReason
+		if reason == "" {
+			reason = "error"
+		}
+		logWarning(callbackID, "auto mode reviewer gave no verdicts: "+reason, r.cfg.ClassifierModel, errCall, reply)
+	case evaluated < len(uses):
+		logWarning(callbackID, "auto mode reviewer gave unusable verdicts: "+encode(out), r.cfg.ClassifierModel, nil, origReply)
+	case rescued:
+		logWarning(callbackID, "auto mode reviewer reply needed repair or retry", r.cfg.ClassifierModel, nil, origReply)
 	}
 	return out, true
 }
 
-func (r *review) call(uses []*toolUse, callbackID string) ([]byte, error) {
+// parseVerdicts reads the verdicts object, repairing malformed JSON once when the strict parse fails.
+func parseVerdicts(text string) (map[string]json.RawMessage, bool) {
+	start, end := strings.Index(text, "{"), strings.LastIndex(text, "}")
+	var parsed map[string]json.RawMessage
+	repaired := false
+	if start < 0 || end <= start || json.Unmarshal([]byte(text[start:end+1]), &parsed) != nil {
+		fixed, err := jsonrepair.Repair(text)
+		if err != nil || json.Unmarshal([]byte(fixed), &parsed) != nil {
+			return nil, false
+		}
+		repaired = true
+	}
+	var verdicts map[string]json.RawMessage
+	if json.Unmarshal(parsed["verdicts"], &verdicts) != nil {
+		return nil, repaired
+	}
+	return verdicts, repaired
+}
+
+func (r *review) call(uses []*toolUse, callbackID string, deadline time.Time) ([]byte, error) {
 	system := policyPrompt + "\n\n" + replyFormatPrompt
 	if r.cfg.ClassifierPrompt != "" {
 		system = r.cfg.ClassifierPrompt + "\n\n" + replyFormatPrompt
@@ -588,7 +655,7 @@ func (r *review) call(uses []*toolUse, callbackID string) ([]byte, error) {
 	select {
 	case o := <-done:
 		return o.body, o.err
-	case <-time.After(reviewerTimeout):
+	case <-time.After(time.Until(deadline)):
 		return nil, errTimeout
 	}
 }
@@ -626,43 +693,21 @@ func replyText(reply []byte) (string, string) {
 	return text, ""
 }
 
-// verdictFor reads one verdict; flagged also accepts the usual string and 0/1 spellings of a boolean, and a
-// present explanation must be a string.
+// verdictFor reads one verdict; flagged must be a boolean and a present explanation must be a string.
 func verdictFor(raw json.RawMessage) verdict {
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &fields)
-	flagged, ok := looseBool(fields["flagged"])
+	var flagged bool
 	explanation, hasExplanation := fields["explanation"]
 	var text string
-	if !ok || (hasExplanation && (!present(explanation) || json.Unmarshal(explanation, &text) != nil)) {
+	if !present(fields["flagged"]) || json.Unmarshal(fields["flagged"], &flagged) != nil ||
+		(hasExplanation && (!present(explanation) || json.Unmarshal(explanation, &text) != nil)) {
 		return unavailable("error")
 	}
 	if !flagged {
 		return verdict{Type: "evaluated", Outcome: "not_flagged"}
 	}
 	return verdict{Type: "evaluated", Outcome: "flagged", Explanation: &text}
-}
-
-func looseBool(raw json.RawMessage) (bool, bool) {
-	var b bool
-	var n float64
-	var s string
-	switch {
-	case !present(raw):
-		return false, false
-	case json.Unmarshal(raw, &b) == nil:
-		return b, true
-	case json.Unmarshal(raw, &n) == nil:
-		return n == 1, n == 0 || n == 1
-	case json.Unmarshal(raw, &s) == nil:
-		switch strings.ToLower(s) {
-		case "1", "on", "t", "true", "y", "yes":
-			return true, true
-		case "0", "off", "f", "false", "n", "no":
-			return false, true
-		}
-	}
-	return false, false
 }
 
 // failureReason maps a failed reviewer call to its reason, or "" when CPA cannot route the reviewer model.
@@ -866,7 +911,7 @@ func (st *streamState) observe(data []byte, callbackID string) ([]byte, bool) {
 	return nil, false
 }
 
-// pending is the message's tool calls; the last block of a max_tokens stop and unparsable arguments are cut off.
+// pending is the message's tool calls; the last block of a max_tokens stop and unparseable arguments are marked truncated.
 func (st *streamState) pending(hitMaxTokens bool) []*toolUse {
 	uses := make([]*toolUse, 0, len(st.order))
 	for _, index := range st.order {
@@ -915,10 +960,16 @@ var callHost = func(method string, payload any) (json.RawMessage, error) {
 	return env.Result, nil
 }
 
-func logWarning(callbackID, message, model string, err error) {
+// CPA prints only the fields it knows, so the status and reply go in the message, quoted to keep one log line.
+func logWarning(callbackID, message, model string, err error, reply []byte) {
 	fields := map[string]any{"model": model}
+	if hostErr := (*pluginabi.Error)(nil); errors.As(err, &hostErr) {
+		message += fmt.Sprintf(" status=%d", hostErr.HTTPStatus)
+	}
 	if err != nil {
-		fields["error"] = err.Error()
+		fields["error"] = encode(err.Error())
+	} else {
+		message += " reply=" + encode(string(reply))
 	}
 	_, _ = callHost(pluginabi.MethodHostLog, map[string]any{"host_callback_id": callbackID, "level": "warn", "message": message, "fields": fields})
 }

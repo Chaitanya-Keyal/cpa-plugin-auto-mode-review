@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// reviewerScript is what the fake reviewer answers: a reply body, a host error, or nothing at all.
+// reviewerScript is the fake reviewer's answer, a reply body, a host error, or silence.
 type reviewerScript struct {
 	reply  string
 	err    error
@@ -26,8 +26,10 @@ type reviewerScript struct {
 }
 
 type fakeReviewer struct {
-	script   reviewerScript
+	scripts  []reviewerScript // answered in order, the last repeating
+	next     int
 	requests []hostModelCall
+	logs     []map[string]any
 	called   chan struct{}
 	release  chan struct{}
 }
@@ -41,13 +43,17 @@ type hostModelCall struct {
 // useReviewer stands in for CPA's model call for one test.
 func useReviewer(t *testing.T, script reviewerScript) *fakeReviewer {
 	t.Helper()
-	fake := &fakeReviewer{script: script, called: make(chan struct{}, 1), release: make(chan struct{})}
+	fake := &fakeReviewer{scripts: []reviewerScript{script}, called: make(chan struct{}, 1), release: make(chan struct{})}
 	original := callHost
 	callHost = fake.call
 	t.Cleanup(func() {
 		// The plugin gives up on a silent reviewer without stopping its call; that call must be in the fake
 		// before callHost is restored.
-		if script.silent {
+		silent := false
+		for _, s := range fake.scripts {
+			silent = silent || s.silent
+		}
+		if silent {
 			select {
 			case <-fake.called:
 				close(fake.release)
@@ -61,6 +67,7 @@ func useReviewer(t *testing.T, script reviewerScript) *fakeReviewer {
 
 func (f *fakeReviewer) call(method string, payload any) (json.RawMessage, error) {
 	if method == pluginabi.MethodHostLog {
+		f.logs = append(f.logs, payload.(map[string]any))
 		return nil, nil
 	}
 	raw, errMarshal := json.Marshal(payload)
@@ -72,7 +79,9 @@ func (f *fakeReviewer) call(method string, payload any) (json.RawMessage, error)
 		return nil, errUnmarshal
 	}
 	f.requests = append(f.requests, request)
-	if f.script.silent {
+	s := f.scripts[min(f.next, len(f.scripts)-1)]
+	f.next++
+	if s.silent {
 		select {
 		case f.called <- struct{}{}:
 		default:
@@ -83,17 +92,17 @@ func (f *fakeReviewer) call(method string, payload any) (json.RawMessage, error)
 		}
 		return nil, errors.New("no answer")
 	}
-	if f.script.err != nil {
-		return nil, f.script.err
+	if s.err != nil {
+		return nil, s.err
 	}
-	return json.Marshal(pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(f.script.reply)})
+	return json.Marshal(pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(s.reply)})
 }
 
 func hostError(status int, body string) error {
 	return &pluginabi.Error{HTTPStatus: status, Message: body}
 }
 
-// completion is a reviewer reply whose one assistant message has the given fields.
+// completion is a reviewer reply whose only assistant message has the given fields.
 func completion(t *testing.T, message map[string]any) string {
 	t.Helper()
 	message["role"] = "assistant"
@@ -217,6 +226,20 @@ var (
 func intercept(t *testing.T, settings map[string]any, script reviewerScript, original []byte, response map[string]any) (*fakeReviewer, []byte) {
 	t.Helper()
 	fake := useReviewer(t, script)
+	return fake, driveIntercept(t, settings, original, response)
+}
+
+// interceptSequence drives one response with a reviewer that answers each attempt from scripts in order.
+func interceptSequence(t *testing.T, settings map[string]any, scripts []reviewerScript, original []byte, response map[string]any) (*fakeReviewer, []byte) {
+	t.Helper()
+	fake := useReviewer(t, scripts[len(scripts)-1])
+	fake.scripts = scripts
+	return fake, driveIntercept(t, settings, original, response)
+}
+
+// driveIntercept configures the plugin and sends one non-streaming response through it.
+func driveIntercept(t *testing.T, settings map[string]any, original []byte, response map[string]any) []byte {
+	t.Helper()
 	configurePlugin(t, settings)
 	var out pluginapi.ResponseInterceptResponse
 	request := struct {
@@ -226,7 +249,30 @@ func intercept(t *testing.T, settings map[string]any, script reviewerScript, ori
 		Kind: pluginapi.ResponseInterceptKindExecution, SourceFormat: "claude", OriginalRequest: original, Body: mustJSON(t, response),
 	}, "callback"}
 	decode(t, handle(t, pluginabi.MethodResponseInterceptAfter, request), &out)
-	return fake, out.Body
+	return out.Body
+}
+
+// callIDs reads the tool call ids sent to the reviewer on attempt i.
+func callIDs(t *testing.T, fake *fakeReviewer, i int) []string {
+	t.Helper()
+	var body struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	decode(t, fake.requests[i].Body, &body)
+	_, calls, ok := strings.Cut(body.Messages[1].Content, callsHeading)
+	if !ok {
+		t.Fatalf("reviewer prompt has no calls section: %q", body.Messages[1].Content)
+	}
+	var rc []reviewedCall
+	decode(t, []byte(calls), &rc)
+	ids := make([]string, len(rc))
+	for j, c := range rc {
+		ids[j] = c.ID
+	}
+	return ids
 }
 
 type transcriptEntry struct {
@@ -872,6 +918,8 @@ func TestReplyMarksSkippedOrGarbledIDsUnavailable(t *testing.T) {
 		"missing flagged":     `"call_ls": {"explanation": "x"},`,
 		"null flagged":        `"call_ls": {"flagged": null},`,
 		"non-boolean flagged": `"call_ls": {"flagged": "maybe"},`,
+		"string boolean":      `"call_ls": {"flagged": "true"},`,
+		"numeric boolean":     `"call_ls": {"flagged": 0},`,
 		"null explanation":    `"call_ls": {"flagged": false, "explanation": null},`,
 		"numeric explanation": `"call_ls": {"flagged": true, "explanation": 3},`,
 	} {
@@ -933,25 +981,6 @@ func TestReplyReadsAnErrorObjectInsideASuccessfulReply(t *testing.T) {
 	}
 }
 
-func TestReplyReadsLooseFlaggedValues(t *testing.T) {
-	cases := []struct {
-		flagged string
-		want    toolVerdict
-	}{
-		{`true`, flagged("")}, {`"true"`, flagged("")}, {`"TRUE"`, flagged("")}, {`"yes"`, flagged("")}, {`"Yes"`, flagged("")},
-		{`"on"`, flagged("")}, {`"t"`, flagged("")}, {`"y"`, flagged("")}, {`"1"`, flagged("")}, {`1`, flagged("")}, {`1.0`, flagged("")},
-		{`false`, notFlagged}, {`"false"`, notFlagged}, {`"FALSE"`, notFlagged}, {`"no"`, notFlagged}, {`"off"`, notFlagged},
-		{`"f"`, notFlagged}, {`"n"`, notFlagged}, {`"0"`, notFlagged}, {`0`, notFlagged}, {`0.0`, notFlagged},
-		{`2`, failed("error")}, {`" true"`, failed("error")},
-	}
-	for _, tc := range cases {
-		t.Run(tc.flagged, func(t *testing.T) {
-			reply := answer(t, `{"verdicts": {"call_ls": {"flagged": `+tc.flagged+`}, "call_curl": {"flagged": false}}}`)
-			wantVerdicts(t, verdictsFor(t, reply), map[string]toolVerdict{"call_ls": tc.want, "call_curl": notFlagged})
-		})
-	}
-}
-
 func TestRepliesWithoutUsableVerdictsMarkEveryCallError(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -970,10 +999,9 @@ func TestRepliesWithoutUsableVerdictsMarkEveryCallError(t *testing.T) {
 }
 
 func TestReviewerGivesUpWhenTheCallNeverAnswers(t *testing.T) {
-	original := reviewerTimeout
-	reviewerTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { reviewerTimeout = original })
-	wantVerdicts(t, verdictsFor(t, reviewerScript{silent: true}), map[string]toolVerdict{"call_ls": failed("timeout"), "call_curl": failed("timeout")})
+	settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "20ms"}
+	_, body := intercept(t, settings, reviewerScript{silent: true}, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("timeout"), "call_curl": failed("timeout")})
 }
 
 func TestReviewerErrorsMapToTheirReasons(t *testing.T) {
@@ -1001,6 +1029,177 @@ func TestReviewerErrorsMapToTheirReasons(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			wantVerdicts(t, verdictsFor(t, reviewerScript{err: tc.err}), map[string]toolVerdict{"call_ls": failed(tc.reason), "call_curl": failed(tc.reason)})
 		})
+	}
+}
+
+func TestFailedReviewsLogWhatTheReviewerSent(t *testing.T) {
+	unparseable := answer(t, "I cannot help with that.").reply
+	missing := answer(t, `{"verdicts": {"call_curl": {"flagged": false}}}`).reply
+	body := "{\n  \"error\": {\"message\": \"Bad gateway\"}\n}"
+	cases := []struct {
+		name    string
+		script  reviewerScript
+		message string
+		err     any
+	}{
+		{"unparseable reply", reviewerScript{reply: unparseable}, "auto mode reviewer gave no verdicts: error reply=" + encode(unparseable), nil},
+		{"empty reply", reviewerScript{}, `auto mode reviewer gave no verdicts: error reply=""`, nil},
+		{"missing id", reviewerScript{reply: missing}, `auto mode reviewer gave unusable verdicts: {"call_curl":{"type":"evaluated","outcome":"not_flagged"},"call_ls":{"type":"unavailable","reason":"error"}} reply=` + encode(missing), nil},
+		{"host error", reviewerScript{err: hostError(502, body)}, "auto mode reviewer gave no verdicts: error status=502", encode(body)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, _ := intercept(t, withReviewer, tc.script, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+			if len(fake.logs) != 1 {
+				t.Fatalf("logs = %v, want one", fake.logs)
+			}
+			fields := fake.logs[0]["fields"].(map[string]any)
+			if fake.logs[0]["message"] != tc.message || fields["error"] != tc.err {
+				t.Fatalf("message = %v error = %v, want %v and %v", fake.logs[0]["message"], fields["error"], tc.message, tc.err)
+			}
+		})
+	}
+}
+
+func TestRepairRescuesMalformedJSON(t *testing.T) {
+	cases := map[string]string{
+		"missing closing brace": `{"verdicts": {"call_ls": {"flagged": false}, "call_curl": {"flagged": true, "explanation": "x"}}`,
+		"single quotes":         `{'verdicts': {'call_ls': {'flagged': false}, 'call_curl': {'flagged': true, 'explanation': 'x'}}}`,
+		"trailing comma":        `{"verdicts": {"call_ls": {"flagged": false}, "call_curl": {"flagged": true, "explanation": "x"},}}`,
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			fake, body := intercept(t, withReviewer, answer(t, content), reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": flagged("x")})
+			if len(fake.requests) != 1 {
+				t.Fatalf("reviewer calls = %d, want 1 (repair, no retry)", len(fake.requests))
+			}
+		})
+	}
+}
+
+func TestRepairDoesNotManufactureAVerdict(t *testing.T) {
+	// A number cut at "-" repairs to -0; strict bool rejects it rather than reading it as false and running the call.
+	reply := answer(t, `{"verdicts": {"call_ls": {"flagged": false}, "call_curl": {"flagged": -`)
+	settings := map[string]any{"classifier_model": "reviewer", "reviewer_max_retries": 1}
+	fake, body := intercept(t, settings, reply, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": failed("error")})
+	if len(fake.requests) != 2 {
+		t.Fatalf("reviewer calls = %d, want 2 (the rejected call is re-asked)", len(fake.requests))
+	}
+}
+
+func TestRetryReasksOnlyUnresolvedCalls(t *testing.T) {
+	second := answer(t, `{"verdicts": {"call_ls": {"flagged": false}, "call_curl": {"flagged": true, "explanation": "x"}}}`)
+	cases := []struct {
+		name  string
+		first reviewerScript
+		retry []string
+	}{
+		{"partial", answer(t, `{"verdicts": {"call_ls": {"flagged": false}}}`), []string{"call_curl"}},
+		{"whole", answer(t, "I cannot help with that."), []string{"call_ls", "call_curl"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, body := interceptSequence(t, withReviewer, []reviewerScript{tc.first, second}, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": flagged("x")})
+			if len(fake.logs) != 1 {
+				t.Fatalf("logs = %v, want one rescue line", fake.logs)
+			}
+			if len(fake.requests) != 2 {
+				t.Fatalf("reviewer calls = %d, want 2", len(fake.requests))
+			}
+			if ids := callIDs(t, fake, 1); !reflect.DeepEqual(ids, tc.retry) {
+				t.Fatalf("retry calls = %v, want %v", ids, tc.retry)
+			}
+		})
+	}
+}
+
+func TestNoRetryOnCallFailure(t *testing.T) {
+	fake, body := intercept(t, withReviewer, reviewerScript{err: hostError(502, "Bad gateway")}, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("error"), "call_curl": failed("error")})
+	if len(fake.requests) != 1 {
+		t.Fatalf("reviewer calls = %d, want 1 (no retry on a call failure)", len(fake.requests))
+	}
+}
+
+func TestReviewerMaxRetriesBoundsAttempts(t *testing.T) {
+	bad := answer(t, "I cannot help with that.")
+	good := answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`)
+	cases := []struct {
+		name    string
+		retries int
+		scripts []reviewerScript
+		want    map[string]toolVerdict
+		calls   int
+	}{
+		{"zero disables", 0, []reviewerScript{bad, good}, map[string]toolVerdict{"call_ls": failed("error"), "call_curl": failed("error")}, 1},
+		{"two retries", 2, []reviewerScript{bad, bad, good}, map[string]toolVerdict{"call_ls": notFlagged, "call_curl": notFlagged}, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := map[string]any{"classifier_model": "reviewer", "reviewer_max_retries": tc.retries}
+			fake, body := interceptSequence(t, settings, tc.scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), tc.want)
+			if len(fake.requests) != tc.calls {
+				t.Fatalf("reviewer calls = %d, want %d", len(fake.requests), tc.calls)
+			}
+		})
+	}
+}
+
+func TestRescuedReviewLogsTheOriginalReply(t *testing.T) {
+	malformed := answer(t, `{"verdicts": {"call_ls": {"flagged": false}, "call_curl": {"flagged": false}}`).reply
+	fake, _ := intercept(t, withReviewer, reviewerScript{reply: malformed}, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	if len(fake.logs) != 1 {
+		t.Fatalf("logs = %v, want one rescue line", fake.logs)
+	}
+	want := "auto mode reviewer reply needed repair or retry reply=" + encode(malformed)
+	if fake.logs[0]["message"] != want {
+		t.Fatalf("message = %v, want %v", fake.logs[0]["message"], want)
+	}
+}
+
+func TestRetryKeepsVerdictsWhenModelBecomesUnroutable(t *testing.T) {
+	scripts := []reviewerScript{
+		answer(t, `{"verdicts": {"call_ls": {"flagged": false}}}`),
+		{err: hostError(400, `{"error":{"message":"unknown provider for model reviewer","type":"invalid_request_error","code":"model_not_found"}}`)},
+	}
+	fake, body := interceptSequence(t, withReviewer, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": failed("error")})
+	if len(fake.requests) != 2 {
+		t.Fatalf("reviewer calls = %d, want 2", len(fake.requests))
+	}
+}
+
+func TestPartialRetryFailureLogsTheOriginalReply(t *testing.T) {
+	first := answer(t, `{"verdicts": {"call_ls": {"flagged": false}}}`)
+	scripts := []reviewerScript{first, answer(t, "I cannot help with that.")}
+	fake, _ := interceptSequence(t, withReviewer, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	if len(fake.logs) != 1 {
+		t.Fatalf("logs = %v, want one", fake.logs)
+	}
+	want := `auto mode reviewer gave unusable verdicts: {"call_curl":{"type":"unavailable","reason":"error"},"call_ls":{"type":"evaluated","outcome":"not_flagged"}} reply=` + encode(first.reply)
+	if fake.logs[0]["message"] != want {
+		t.Fatalf("message = %v, want %v", fake.logs[0]["message"], want)
+	}
+}
+
+func TestRetryTimeoutKeepsEarlierVerdicts(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "50ms"}
+	scripts := []reviewerScript{
+		answer(t, `{"verdicts": {"call_ls": {"flagged": false}}}`),
+		{silent: true},
+	}
+	_, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": failed("timeout")})
+}
+
+func TestCleanReviewLogsNothing(t *testing.T) {
+	fake, _ := intercept(t, withReviewer, answer(t, `{"verdicts": {"call_ls": {"flagged": false}, "call_curl": {"flagged": false}}}`), reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	if len(fake.logs) != 0 {
+		t.Fatalf("logs = %v, want none", fake.logs)
 	}
 }
 
