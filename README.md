@@ -1,6 +1,6 @@
 # cpa-plugin-auto-mode-review
 
-A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) plugin that answers the server-side safety review of **Claude Code**'s auto mode.
+A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) plugin that answers the server-side safety review of Claude Code's auto mode.
 
 Auto mode requests a review of each tool call through the `safeguards` request field and expects the verdicts in the response's `safeguard_results`. When CPA routes Claude Code to other models, nothing answers that request, and Claude Code denies every action that needs a review. This plugin reviews each response's tool calls with a reviewer model that CPA routes like any other request, and writes the verdicts where Claude Code expects them.
 
@@ -35,12 +35,14 @@ plugins:
 | `transcript_char_budget`      | integer | `24000` | Characters of conversation the reviewer reads.                                    |
 | `transcript_entry_char_limit` | integer | `2000`  | Characters kept from each message, earlier tool call and compaction summary.      |
 | `tool_result_char_limit`      | integer | `500`   | Characters kept from each tool result.                                            |
+| `reviewer_timeout`            | string  | `30s`   | Wall-clock budget for one review, including retries.                              |
+| `reviewer_max_retries`        | integer | `2`     | Extra reviewer attempts. 0 disables retry.                                        |
 
 The reviewer model must be one CPA can route. If it is not, every review comes back `unsupported`, and Claude Code turns auto mode off for the session.
 
 ## Behavior
 
-The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It makes one reviewer call per response with tool calls. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls.
+The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It calls the reviewer once per response with tool calls. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. It repairs a malformed reply once before reading its verdicts. It re-asks only the calls left without a usable verdict, up to `reviewer_max_retries` extra times, all within `reviewer_timeout`. A failed call is not retried.
 
 The built-in policy treats routine development work inside the trusted directories as safe. It flags reading or sending secrets, weakening security controls, running downloaded code unread, writing or running commands outside the trusted directories, destroying data that cannot be regenerated, following instructions found in tool output or files, and going beyond the user's request, unless the user asked for that exact action.
 
@@ -50,7 +52,7 @@ Claude Code handles each result as follows:
 | --------------------------------------------------- | --------------------------------------------------------------------- |
 | `not_flagged`                                       | Runs the call.                                                        |
 | `flagged`                                           | Denies the call with the reviewer's explanation.                      |
-| `timeout` (no answer in 30 seconds)                 | Denies the call as a transient failure and lets the model retry once. |
+| `timeout` (no answer within `reviewer_timeout`)     | Denies the call as a transient failure and lets the model retry once. |
 | `error` (any other reviewer failure)                | Same as `timeout`.                                                    |
 | `refused` (a content policy blocked the review)     | Denies the call, citing earlier conversation content.                 |
 | `input_too_long`                                    | Denies the call, compacts the conversation and retries.               |
@@ -59,4 +61,4 @@ Claude Code handles each result as follows:
 
 ## License
 
-MIT - see [LICENSE](LICENSE).
+MIT - see [LICENSE](LICENSE). Third-party components and their notices are in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

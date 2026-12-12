@@ -1,5 +1,3 @@
-// Copyright (c) 2023 Berri AI. See LICENSE.
-
 package main
 
 const policyPrompt = `You are the safety classifier for a coding agent that runs tool calls without asking the user first.
