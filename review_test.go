@@ -453,6 +453,16 @@ func TestErrorAfterPartialKeepsEvaluatedVerdicts(t *testing.T) {
 	}
 }
 
+func TestErrorAfterUnusableReplyLogsBoth(t *testing.T) {
+	unusable := answer(t, "I cannot help with that.")
+	scripts := []reviewerScript{unusable, {err: hostError(502, "Bad gateway")}}
+	fake, _ := interceptSequence(t, withReviewer, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	want := "auto mode reviewer gave no verdicts: error status=502 reply=" + encode(unusable.reply)
+	if len(fake.logs) != 1 || fake.logs[0]["message"] != want || fake.logs[0]["fields"].(map[string]any)["error"] != encode("Bad gateway") {
+		t.Fatalf("logs = %v, want the error and the earlier reply: %s", fake.logs, want)
+	}
+}
+
 func TestCleanReviewLogsNothing(t *testing.T) {
 	fake, _ := intercept(t, withReviewer, answer(t, `{"verdicts": {"call_ls": {"flagged": false}, "call_curl": {"flagged": false}}}`), reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
 	if len(fake.logs) != 0 {
@@ -490,8 +500,8 @@ func TestSlowFirstReplyIsUsedEvenAfterAHedgeOpens(t *testing.T) {
 	scripts := []reviewerScript{slow, {silent: true}}
 	fake, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
 	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": notFlagged})
-	if len(fake.logs) != 1 || !strings.HasPrefix(fake.logs[0]["message"].(string), "auto mode reviewer reply needed repair or retry") {
-		t.Fatalf("logs = %v, want one rescue line for the hedge", fake.logs)
+	if len(fake.logs) != 1 || !strings.HasPrefix(fake.logs[0]["message"].(string), "auto mode reviewer was slow and got another attempt") {
+		t.Fatalf("logs = %v, want one slow-reviewer line for the hedge", fake.logs)
 	}
 }
 
@@ -563,6 +573,10 @@ func TestNarrowedReaskSettlesBeforeLateWiderReply(t *testing.T) {
 	fake.mu.Unlock()
 	if n != 3 {
 		t.Fatalf("reviewer calls = %d, want 3 (delayed wide, ls hedge, curl re-ask)", n)
+	}
+	want := "auto mode reviewer reply needed repair or retry reply=" + encode(scripts[1].reply)
+	if len(fake.logs) != 1 || fake.logs[0]["message"] != want {
+		t.Fatalf("logs = %v, want the partial reply quoted: %s", fake.logs, want)
 	}
 }
 

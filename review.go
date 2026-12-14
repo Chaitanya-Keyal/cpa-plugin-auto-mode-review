@@ -121,7 +121,6 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 		host := callHost
 		opened++
 		live++
-		rescued = rescued || opened > 1
 		go func() { done <- r.callOnce(host, body, callbackID) }()
 	}
 	open()
@@ -174,6 +173,7 @@ loop:
 				break loop
 			}
 			pending, prevText = next, text
+			rescued = true
 			if opened < attempts {
 				open()
 			}
@@ -205,6 +205,8 @@ loop:
 		logWarning(callbackID, "auto mode reviewer gave unusable verdicts: "+encode(out), r.cfg.ClassifierModel, nil, firstReply)
 	case rescued:
 		logWarning(callbackID, "auto mode reviewer reply needed repair or retry", r.cfg.ClassifierModel, nil, firstReply)
+	case opened > 1:
+		logWarning(callbackID, "auto mode reviewer was slow and got another attempt", r.cfg.ClassifierModel, nil, firstReply)
 	}
 	return out, true
 }

@@ -231,7 +231,7 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             pluginName,
-			Version:          "0.2.3",
+			Version:          "0.2.4",
 			Author:           "Logan Russell",
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
@@ -320,7 +320,8 @@ func logWarning(callbackID, message, model string, err error, reply []byte) {
 	}
 	if err != nil {
 		fields["error"] = encode(err.Error())
-	} else {
+	}
+	if err == nil || reply != nil {
 		message += " reply=" + encode(string(reply))
 	}
 	_, _ = callHost(pluginabi.MethodHostLog, map[string]any{"host_callback_id": callbackID, "level": "warn", "message": message, "fields": fields})
