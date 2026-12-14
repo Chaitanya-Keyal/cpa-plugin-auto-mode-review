@@ -2,9 +2,11 @@ package main
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func sameApartFromResults(t *testing.T, served []byte, original map[string]any) {
@@ -439,6 +441,18 @@ func TestRetryTimeoutKeepsEarlierVerdicts(t *testing.T) {
 	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": failed("timeout")})
 }
 
+func TestErrorAfterPartialKeepsEvaluatedVerdicts(t *testing.T) {
+	scripts := []reviewerScript{
+		answer(t, `{"verdicts": {"call_ls": {"flagged": false}}}`),
+		{err: hostError(502, "Bad gateway")},
+	}
+	fake, body := interceptSequence(t, withReviewer, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": failed("error")})
+	if len(fake.requests) != 2 {
+		t.Fatalf("reviewer calls = %d, want 2 (the error ends the review, no further attempt)", len(fake.requests))
+	}
+}
+
 func TestCleanReviewLogsNothing(t *testing.T) {
 	fake, _ := intercept(t, withReviewer, answer(t, `{"verdicts": {"call_ls": {"flagged": false}, "call_curl": {"flagged": false}}}`), reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
 	if len(fake.logs) != 0 {
@@ -453,4 +467,111 @@ func TestOnlyTruncatedCallsSkipTheReviewer(t *testing.T) {
 		t.Fatalf("reviewer calls = %d, want 0", len(fake.requests))
 	}
 	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_rm": failed("truncated")})
+}
+
+// bothVerdicts is a reviewer reply that settles call_ls and call_curl.
+func bothVerdicts(t *testing.T) reviewerScript {
+	t.Helper()
+	return answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":false}}}`)
+}
+
+func TestStalledReviewerGetsAnotherChanceWithinTheBudget(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "300ms"}
+	scripts := []reviewerScript{{silent: true}, bothVerdicts(t)}
+	_, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": notFlagged})
+}
+
+// A slow first reply is still heard after a hedge opens; a plain share split would abandon it and time out.
+func TestSlowFirstReplyIsUsedEvenAfterAHedgeOpens(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "400ms"}
+	slow := bothVerdicts(t)
+	slow.delay = 300 * time.Millisecond
+	scripts := []reviewerScript{slow, {silent: true}}
+	fake, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": notFlagged})
+	if len(fake.logs) != 1 || !strings.HasPrefix(fake.logs[0]["message"].(string), "auto mode reviewer reply needed repair or retry") {
+		t.Fatalf("logs = %v, want one rescue line for the hedge", fake.logs)
+	}
+}
+
+func TestNonPositiveMaxRetriesKeepsOneAttemptAndOpensNoHedge(t *testing.T) {
+	for name, retries := range map[string]int{"zero": 0, "negative": -1} {
+		t.Run(name, func(t *testing.T) {
+			settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "150ms", "reviewer_max_retries": retries}
+			scripts := []reviewerScript{{silent: true}, bothVerdicts(t)}
+			_, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("timeout"), "call_curl": failed("timeout")})
+		})
+	}
+}
+
+func TestHedgesAreCappedAtMaxRetries(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "300ms", "reviewer_max_retries": 1}
+	scripts := []reviewerScript{{silent: true}, {silent: true}, bothVerdicts(t)}
+	_, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("timeout"), "call_curl": failed("timeout")})
+}
+
+// A nil-body success still counts as consumed, so a later unroutable error keeps verdicts instead of answering unsupported.
+func TestNilBodySuccessThenUnroutableKeepsVerdicts(t *testing.T) {
+	scripts := []reviewerScript{
+		{noBody: true},
+		{err: hostError(400, `{"error":{"message":"unknown provider for model reviewer","type":"invalid_request_error","code":"model_not_found"}}`)},
+	}
+	_, body := interceptSequence(t, withReviewer, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	results := resultsIn(t, body)
+	if len(results) != 1 || results[0].Status.Type != "available" {
+		t.Fatalf("safeguard_results = %s, want available, not unsupported", mustJSON(t, results))
+	}
+	wantVerdicts(t, toolUsesIn(t, results), map[string]toolVerdict{"call_ls": failed("error"), "call_curl": failed("error")})
+}
+
+func TestNilBodyFirstReplyIsLoggedAsFirst(t *testing.T) {
+	scripts := []reviewerScript{
+		{noBody: true},
+		answer(t, `{"verdicts": {"call_ls": {"flagged": false}}}`),
+	}
+	fake, body := interceptSequence(t, withReviewer, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": failed("error")})
+	want := `auto mode reviewer gave unusable verdicts: {"call_curl":{"type":"unavailable","reason":"error"},"call_ls":{"type":"evaluated","outcome":"not_flagged"}} reply=""`
+	if len(fake.logs) != 1 || fake.logs[0]["message"] != want {
+		t.Fatalf("logs = %v, want the nil first reply quoted: %s", fake.logs, want)
+	}
+}
+
+// A host error ends the review even while an earlier delayed call is in flight. Its late reply is abandoned unread.
+func TestErrorEndsReviewWhileAHedgeIsLive(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "400ms"}
+	slow := bothVerdicts(t)
+	slow.delay = 300 * time.Millisecond
+	scripts := []reviewerScript{slow, {err: hostError(502, "Bad gateway")}}
+	_, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("error"), "call_curl": failed("error")})
+}
+
+// A narrowed re-ask settles the pending calls before an earlier wider reply lands; the late reply is left unread.
+func TestNarrowedReaskSettlesBeforeLateWiderReply(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "400ms"}
+	wide := bothVerdicts(t)
+	wide.delay = 300 * time.Millisecond
+	scripts := []reviewerScript{wide, answer(t, `{"verdicts": {"call_ls": {"flagged": false}}}`), answer(t, `{"verdicts": {"call_curl": {"flagged": false}}}`)}
+	fake, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": notFlagged})
+	fake.mu.Lock()
+	n := len(fake.requests)
+	fake.mu.Unlock()
+	if n != 3 {
+		t.Fatalf("reviewer calls = %d, want 3 (delayed wide, ls hedge, curl re-ask)", n)
+	}
+}
+
+// An absurd reviewer_max_retries clamps to reviewerMaxAttempts instead of overflowing makechan and crashing CPA.
+func TestAbsurdMaxRetriesClampsAttempts(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "reviewer_max_retries": math.MaxInt64 - 1}
+	fake, body := interceptSequence(t, settings, []reviewerScript{{noBody: true}}, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("error"), "call_curl": failed("error")})
+	if len(fake.requests) != reviewerMaxAttempts {
+		t.Fatalf("reviewer calls = %d, want %d", len(fake.requests), reviewerMaxAttempts)
+	}
 }

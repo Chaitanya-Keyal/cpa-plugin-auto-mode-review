@@ -13,7 +13,11 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-const reviewerMaxTokens = 4096
+const (
+	reviewerMaxTokens = 4096
+	// reviewerMaxAttempts bounds makechan and request fan-out from unvalidated reviewer_max_retries.
+	reviewerMaxAttempts = 8
+)
 
 var (
 	errTimeout    = errors.New("reviewer gave no answer in time")
@@ -91,59 +95,99 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 }
 
 // verdicts asks the reviewer about the complete calls; served is false when CPA cannot route the reviewer model.
+// Attempts race within one budget; verdicts read by id, so any reply settles the pending set and a late wider reply is safe.
 func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdict, bool) {
 	deadline := time.Now().Add(r.cfg.ReviewerTimeout)
 	maxRetries := defaultReviewerMaxRetries
 	if r.cfg.ReviewerMaxRetries != nil {
 		maxRetries = *r.cfg.ReviewerMaxRetries
 	}
+	// Clamp before the increment so an absurd maxRetries cannot overflow.
+	attempts := min(max(maxRetries, 0), reviewerMaxAttempts-1) + 1
 	out := map[string]verdict{}
 	pending := uses
 	prevText := ""
-	var reply, origReply []byte
-	var errCall error
-	callReason := ""
-	rescued := false
-	for attempt := 0; ; attempt++ {
-		reply, errCall = r.call(pending, callbackID, deadline, prevText)
-		if attempt == 0 {
-			origReply = reply
-		}
-		callReason = ""
-		if errCall != nil {
-			if callReason = failureReason(errCall); callReason == "" {
-				if attempt == 0 {
-					logWarning(callbackID, "auto mode reviewer is not served by this proxy", r.cfg.ClassifierModel, errCall, nil)
-					return nil, false
-				}
-				// A retry that cannot route the model keeps the verdicts already evaluated instead of answering unsupported.
-				break
-			}
-		}
-		text := ""
-		if callReason == "" {
-			text, callReason = replyText(reply)
-		}
-		verdicts, repaired := parseVerdicts(text)
-		rescued = rescued || repaired
-		var next []*toolUse
-		for _, use := range pending {
-			if callReason != "" {
-				out[use.ID] = unavailable(callReason)
-			} else {
-				out[use.ID] = verdictFor(verdicts[use.ID])
-			}
-			if out[use.ID].Type != "evaluated" {
-				next = append(next, use)
-			}
-		}
-		// Retry only when the call succeeded but left calls without a usable verdict.
-		if len(next) == 0 || callReason != "" || attempt >= maxRetries || !time.Now().Before(deadline) {
+	// Buffered so a call left running after the review ends can still deliver and exit without blocking.
+	done := make(chan reviewOutcome, attempts)
+	opened, live := 0, 0
+	var firstReply, lastReply []byte
+	var lastErr error
+	reason := ""
+	// A successful reply can carry a nil body, so consumed is tracked apart from firstReply.
+	rescued, consumed := false, false
+	open := func() {
+		body := r.requestBody(pending, prevText)
+		// Capture so a late worker never reads callHost after it is swapped.
+		host := callHost
+		opened++
+		live++
+		rescued = rescued || opened > 1
+		go func() { done <- r.callOnce(host, body, callbackID) }()
+	}
+	open()
+loop:
+	for {
+		left := time.Until(deadline)
+		if left <= 0 {
+			reason, lastErr = "timeout", errTimeout
 			break
 		}
-		pending = next
-		rescued = true
-		prevText = text
+		// Exhausted openings with nothing in flight keep the filled "error"; only the deadline marks "timeout".
+		if live == 0 && opened == attempts {
+			break
+		}
+		// Split what is left across the attempts still available.
+		share := left / time.Duration(attempts-opened+1)
+		select {
+		case o := <-done:
+			live--
+			if o.err != nil {
+				lastErr = o.err
+				reason = failureReason(o.err)
+				// An unroutable model answers unsupported only before any reply; a later one keeps the verdicts.
+				if reason == "" && !consumed {
+					logWarning(callbackID, "auto mode reviewer is not served by this proxy", r.cfg.ClassifierModel, o.err, nil)
+					return nil, false
+				}
+				break loop
+			}
+			if !consumed {
+				firstReply = o.body
+			}
+			consumed = true
+			lastReply = o.body
+			text, callReason := replyText(o.body)
+			if callReason != "" {
+				reason = callReason
+				break loop
+			}
+			verdicts, repaired := parseVerdicts(text)
+			rescued = rescued || repaired
+			var next []*toolUse
+			for _, use := range pending {
+				out[use.ID] = verdictFor(verdicts[use.ID])
+				if out[use.ID].Type != "evaluated" {
+					next = append(next, use)
+				}
+			}
+			if len(next) == 0 {
+				break loop
+			}
+			pending, prevText = next, text
+			if opened < attempts {
+				open()
+			}
+		case <-time.After(share):
+			if opened < attempts {
+				open()
+			}
+		}
+	}
+	// A failure reason fills the still-pending calls; the other exits keep what is already filled.
+	if reason != "" {
+		for _, use := range pending {
+			out[use.ID] = unavailable(reason)
+		}
 	}
 	evaluated := 0
 	for _, use := range uses {
@@ -153,15 +197,14 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 	}
 	switch {
 	case evaluated == 0:
-		reason := callReason
 		if reason == "" {
 			reason = "error"
 		}
-		logWarning(callbackID, "auto mode reviewer gave no verdicts: "+reason, r.cfg.ClassifierModel, errCall, reply)
+		logWarning(callbackID, "auto mode reviewer gave no verdicts: "+reason, r.cfg.ClassifierModel, lastErr, lastReply)
 	case evaluated < len(uses):
-		logWarning(callbackID, "auto mode reviewer gave unusable verdicts: "+encode(out), r.cfg.ClassifierModel, nil, origReply)
+		logWarning(callbackID, "auto mode reviewer gave unusable verdicts: "+encode(out), r.cfg.ClassifierModel, nil, firstReply)
 	case rescued:
-		logWarning(callbackID, "auto mode reviewer reply needed repair or retry", r.cfg.ClassifierModel, nil, origReply)
+		logWarning(callbackID, "auto mode reviewer reply needed repair or retry", r.cfg.ClassifierModel, nil, firstReply)
 	}
 	return out, true
 }
@@ -185,7 +228,13 @@ func parseVerdicts(text string) (map[string]json.RawMessage, bool) {
 	return verdicts, repaired
 }
 
-func (r *review) call(uses []*toolUse, callbackID string, deadline time.Time, prevText string) ([]byte, error) {
+type reviewOutcome struct {
+	body []byte
+	err  error
+}
+
+// requestBody renders the reviewer request for the pending calls, quoting the last unusable reply on a re-ask.
+func (r *review) requestBody(uses []*toolUse, prevText string) []byte {
 	system := policyPrompt + "\n\n" + replyFormatPrompt
 	if r.cfg.ClassifierPrompt != "" {
 		system = r.cfg.ClassifierPrompt + "\n\n" + replyFormatPrompt
@@ -196,34 +245,24 @@ func (r *review) call(uses []*toolUse, callbackID string, deadline time.Time, pr
 		user += "\n\nYour last reply failed output validation.\n" + replyFormatPrompt +
 			"\nAnswer only the ids listed above; any other id below is already settled. Do not copy the shape of the reply below:\n" + prevText
 	}
-	body := encode(map[string]any{
+	return []byte(encode(map[string]any{
 		"model":      r.cfg.ClassifierModel,
 		"messages":   []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}},
 		"max_tokens": reviewerMaxTokens,
-	})
-	type outcome struct {
-		body []byte
-		err  error
+	}))
+}
+
+// host.model has no cancel; a call left running after the review ends finishes on its own.
+func (r *review) callOnce(host func(string, any) (json.RawMessage, error), body []byte, callbackID string) reviewOutcome {
+	raw, errCall := host(pluginabi.MethodHostModelExecute, struct {
+		pluginapi.HostModelExecutionRequest
+		HostCallbackID string `json:"host_callback_id,omitempty"`
+	}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: r.cfg.ClassifierModel, Body: body}, callbackID})
+	var resp pluginapi.HostModelExecutionResponse
+	if errCall == nil {
+		errCall = json.Unmarshal(raw, &resp)
 	}
-	done := make(chan outcome, 1)
-	go func() {
-		raw, errCall := callHost(pluginabi.MethodHostModelExecute, struct {
-			pluginapi.HostModelExecutionRequest
-			HostCallbackID string `json:"host_callback_id,omitempty"`
-		}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: r.cfg.ClassifierModel, Body: []byte(body)}, callbackID})
-		var resp pluginapi.HostModelExecutionResponse
-		if errCall == nil {
-			errCall = json.Unmarshal(raw, &resp)
-		}
-		done <- outcome{resp.Body, errCall}
-	}()
-	// host.model has no cancel, so a call past the limit is left to finish on its own.
-	select {
-	case o := <-done:
-		return o.body, o.err
-	case <-time.After(time.Until(deadline)):
-		return nil, errTimeout
-	}
+	return reviewOutcome{resp.Body, errCall}
 }
 
 // replyText is the first choice's content without a leading thinking block, or the reason for an error the
@@ -278,9 +317,6 @@ func verdictFor(raw json.RawMessage) verdict {
 
 // failureReason maps a failed reviewer call to its reason, or "" when CPA cannot route the reviewer model.
 func failureReason(err error) string {
-	if errors.Is(err, errTimeout) {
-		return "timeout"
-	}
 	status := 0
 	if hostErr := (*pluginabi.Error)(nil); errors.As(err, &hostErr) {
 		status = hostErr.HTTPStatus

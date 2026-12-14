@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,13 +18,18 @@ import (
 )
 
 // reviewerScript is the fake reviewer's answer, a reply body, a host error, or silence.
+// delay holds a non-silent answer back so a test can order replies against the share boundaries.
+// noBody answers 200 with a nil body.
 type reviewerScript struct {
 	reply  string
 	err    error
 	silent bool
+	delay  time.Duration
+	noBody bool
 }
 
 type fakeReviewer struct {
+	mu       sync.Mutex       // hedges call concurrently; readers lock or consume all workers first
 	scripts  []reviewerScript // answered in order, the last repeating
 	next     int
 	requests []hostModelCall
@@ -45,8 +51,7 @@ func useReviewer(t *testing.T, script reviewerScript) *fakeReviewer {
 	original := callHost
 	callHost = fake.call
 	t.Cleanup(func() {
-		// The plugin gives up on a silent reviewer without stopping its call; that call must be in the fake
-		// before callHost is restored.
+		// The plugin gives up on a silent reviewer without stopping its call; release ends those workers promptly.
 		silent := false
 		for _, s := range fake.scripts {
 			silent = silent || s.silent
@@ -65,7 +70,9 @@ func useReviewer(t *testing.T, script reviewerScript) *fakeReviewer {
 
 func (f *fakeReviewer) call(method string, payload any) (json.RawMessage, error) {
 	if method == pluginabi.MethodHostLog {
+		f.mu.Lock()
 		f.logs = append(f.logs, payload.(map[string]any))
+		f.mu.Unlock()
 		return nil, nil
 	}
 	raw, errMarshal := json.Marshal(payload)
@@ -76,9 +83,11 @@ func (f *fakeReviewer) call(method string, payload any) (json.RawMessage, error)
 	if errUnmarshal := json.Unmarshal(raw, &request); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
+	f.mu.Lock()
 	f.requests = append(f.requests, request)
 	s := f.scripts[min(f.next, len(f.scripts)-1)]
 	f.next++
+	f.mu.Unlock()
 	if s.silent {
 		select {
 		case f.called <- struct{}{}:
@@ -90,8 +99,12 @@ func (f *fakeReviewer) call(method string, payload any) (json.RawMessage, error)
 		}
 		return nil, errors.New("no answer")
 	}
+	time.Sleep(s.delay)
 	if s.err != nil {
 		return nil, s.err
+	}
+	if s.noBody {
+		return json.Marshal(pluginapi.HostModelExecutionResponse{StatusCode: 200})
 	}
 	return json.Marshal(pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(s.reply)})
 }
@@ -259,7 +272,10 @@ func callIDs(t *testing.T, fake *fakeReviewer, i int) []string {
 			Content string `json:"content"`
 		} `json:"messages"`
 	}
-	decode(t, fake.requests[i].Body, &body)
+	fake.mu.Lock()
+	request := fake.requests[i]
+	fake.mu.Unlock()
+	decode(t, request.Body, &body)
 	_, calls, ok := strings.Cut(body.Messages[1].Content, callsHeading)
 	if !ok {
 		t.Fatalf("reviewer prompt has no calls section: %q", body.Messages[1].Content)
@@ -309,10 +325,16 @@ const (
 // sentToReviewer parses the one reviewer request into its parts.
 func sentToReviewer(t *testing.T, fake *fakeReviewer) reviewerInput {
 	t.Helper()
-	if len(fake.requests) != 1 {
-		t.Fatalf("reviewer calls = %d, want 1", len(fake.requests))
+	fake.mu.Lock()
+	n := len(fake.requests)
+	var request hostModelCall
+	if n == 1 {
+		request = fake.requests[0]
 	}
-	request := fake.requests[0]
+	fake.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("reviewer calls = %d, want 1", n)
+	}
 	if request.HostCallbackID != "callback" || request.EntryProtocol != "openai" || request.ExitProtocol != "openai" {
 		t.Fatalf("host call = %+v, want the client's callback id and the openai protocol both ways", request)
 	}
