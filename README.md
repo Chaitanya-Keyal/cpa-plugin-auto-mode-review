@@ -51,7 +51,7 @@ Claude Code handles each result as follows:
 | Result                                              | Claude Code                                                           |
 | --------------------------------------------------- | --------------------------------------------------------------------- |
 | `not_flagged`                                       | Runs the call.                                                        |
-| `flagged`                                           | Denies the call with the reviewer's explanation.                      |
+| `flagged`                                           | Denies the call with the reviewer's explanation, or asks the user.    |
 | `timeout` (no answer within `reviewer_timeout`)     | Denies the call as a transient failure and lets the model retry once. |
 | `error` (any other reviewer failure)                | Same as `timeout`.                                                    |
 | `refused` (a content policy blocked the review)     | Denies the call, citing earlier conversation content.                 |
