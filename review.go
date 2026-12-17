@@ -70,11 +70,13 @@ func newReview(originalRequest []byte) *review {
 	return nil
 }
 
-// results returns the safeguard_results array; truncated calls are never reviewed.
+// results returns the safeguard_results array; truncated calls and calls to unreviewed tools are never
+// reviewed. An unreviewed call is answered unavailable rather than approved, so a Claude Code that
+// starts using that verdict refuses the call instead of running it unchecked.
 func (r *review) results(uses []*toolUse, callbackID string) string {
 	var complete []*toolUse
 	for _, use := range uses {
-		if !use.truncated {
+		if !use.truncated && !r.cfg.unreviewed[use.Name] {
 			complete = append(complete, use)
 		}
 	}
@@ -90,6 +92,8 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 		toolUses[use.ID] = verdicts[use.ID]
 		if use.truncated {
 			toolUses[use.ID] = unavailable("truncated")
+		} else if r.cfg.unreviewed[use.Name] {
+			toolUses[use.ID] = unavailable("error")
 		}
 	}
 	return encode([]any{map[string]any{"type": "dangerous_tool_use", "status": map[string]any{"type": "available", "tool_uses": toolUses}}})

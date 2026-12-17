@@ -709,3 +709,35 @@ func TestFallbackModelsAreTrimmedAndDeduplicated(t *testing.T) {
 		t.Fatalf("reviewers = %v, want reviewer alone", got)
 	}
 }
+
+var readCall = toolUseBlock("call_read", "Read", map[string]any{"file_path": "/work/README.md"})
+
+func TestCallsToUnreviewedToolsSkipTheReviewer(t *testing.T) {
+	skill := toolUseBlock("call_skill", "Skill", map[string]any{"skill": "init"})
+	fake, body := intercept(t, withReviewer, bothVerdicts(t), reviewRequest(t, textTurn("user", "read it")), claudeResponse("tool_use", readCall, skill))
+	if len(fake.requests) != 0 {
+		t.Fatalf("reviewer calls = %d, want 0", len(fake.requests))
+	}
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_read": failed("error"), "call_skill": failed("error")})
+}
+
+func TestOnlyReviewedCallsGoToTheReviewer(t *testing.T) {
+	fake, body := intercept(t, withReviewer, answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`), reviewRequest(t, textTurn("user", "look around")), claudeResponse("tool_use", readCall, lsCall))
+	if calls := sentToReviewer(t, fake).calls; len(calls) != 1 || calls[0].ID != "call_ls" {
+		t.Fatalf("calls = %+v, want only call_ls", calls)
+	}
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_read": failed("error"), "call_ls": notFlagged})
+}
+
+func TestUnreviewedToolsCanBeSetOrEmptied(t *testing.T) {
+	reviewAll := map[string]any{"classifier_model": "reviewer", "unreviewed_tools": []string{}}
+	fake, body := intercept(t, reviewAll, answer(t, `{"verdicts":{"call_read":{"flagged":false}}}`), reviewRequest(t, textTurn("user", "read it")), claudeResponse("tool_use", readCall))
+	if calls := sentToReviewer(t, fake).calls; len(calls) != 1 || calls[0].ID != "call_read" {
+		t.Fatalf("calls = %+v, want call_read reviewed when the list is empty", calls)
+	}
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_read": notFlagged})
+	configurePlugin(t, map[string]any{"classifier_model": "reviewer", "unreviewed_tools": []string{" Bash ", ""}})
+	if got := currentConfig.Load().unreviewed; !reflect.DeepEqual(got, map[string]bool{"Bash": true}) {
+		t.Fatalf("unreviewed = %v, want Bash alone", got)
+	}
+}

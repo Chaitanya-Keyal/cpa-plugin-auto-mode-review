@@ -32,6 +32,7 @@ plugins:
 | ----------------------------- | ------- | ------- | --------------------------------------------------------------------------------- |
 | `classifier_model`            | string  | `""`    | Model that reviews Claude Code auto mode tool calls. Empty turns reviews off.     |
 | `classifier_fallback_models`  | list    | `[]`    | Models tried in order when the reviewer call fails or cannot be routed.           |
+| `unreviewed_tools`            | list    | see below | Tools never sent to the reviewer. An empty list reviews every tool.            |
 | `classifier_prompt`           | string  | `""`    | Replaces the built-in policy in `policy.go`. The reply format is always appended. |
 | `transcript_char_budget`      | integer | `24000` | Characters of conversation the reviewer reads.                                    |
 | `transcript_entry_char_limit` | integer | `2000`  | Characters kept from each message, earlier tool call and compaction summary.      |
@@ -44,6 +45,8 @@ The reviewer model must be one CPA can route. If neither it nor any fallback mod
 ## Behavior
 
 The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It calls the reviewer for each response with tool calls it can read. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. It repairs a malformed reply once before reading its verdicts. It opens up to `reviewer_max_retries` extra attempts within `reviewer_timeout`, duplicating a call that is still pending or re-asking only the calls left without a usable verdict. A returned error moves the review to the next model in `classifier_fallback_models`, within the same `reviewer_timeout`. CPA already fails over between credentials of one model, so a fallback model is for when that model is rate-limited, down or missing everywhere. A content-policy refusal, or an error from the last model, ends the review without retry. A reply without usable verdicts is re-asked on the same model. Every fallback model may receive the conversation and tool calls.
+
+Claude Code runs some calls whatever their verdict says: `Read`, `ToolSearch`, `ListAgents`, `Skill` and `ReportFindings` (checked on Claude Code 2.1.351). These are the default `unreviewed_tools`. Calls to them are not sent to the reviewer, so a reply that only reads files costs no reviewer call. Each such call is answered `unavailable` rather than approved, so if a later Claude Code starts using those verdicts, it refuses the calls instead of running them unchecked. Set `unreviewed_tools: []` to review every tool.
 
 The built-in policy treats routine development work inside the trusted directories as safe. It flags reading or sending secrets, weakening security controls, running downloaded code unread, writing or running commands outside the trusted directories, destroying data that cannot be regenerated, following instructions found in tool output or files, and going beyond the user's request, unless the user asked for that exact action.
 

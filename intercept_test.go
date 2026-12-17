@@ -286,7 +286,8 @@ func TestStreamedResultsKeepADeltaThatAlreadyCarriesResults(t *testing.T) {
 
 func TestStreamedToolCallWithoutArgumentsKeepsItsStartInput(t *testing.T) {
 	fake := useReviewer(t, answer(t, `{"verdicts":{"call_agents":{"flagged":false}}}`))
-	configurePlugin(t, withReviewer)
+	// ListAgents is unreviewed by default; review every tool so the call reaches the reviewer.
+	configurePlugin(t, map[string]any{"classifier_model": "reviewer", "unreviewed_tools": []string{}})
 	last := stream(t, "claude", reviewRequest(t, textTurn("user", "who is around")), toolStart(t, 0, "call_agents", "ListAgents"), messageDelta(t, "tool_use", nil))
 	wantVerdicts(t, toolUsesIn(t, streamResults(t, last)), map[string]toolVerdict{"call_agents": notFlagged})
 	calls := sentToReviewer(t, fake).calls
