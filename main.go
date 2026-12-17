@@ -86,6 +86,7 @@ var (
 
 type pluginConfig struct {
 	ClassifierModel          string        `yaml:"classifier_model"`
+	ClassifierFallbackModels []string      `yaml:"classifier_fallback_models"`
 	ClassifierPrompt         string        `yaml:"classifier_prompt"`
 	TranscriptCharBudget     int           `yaml:"transcript_char_budget"`
 	TranscriptEntryCharLimit int           `yaml:"transcript_entry_char_limit"`
@@ -208,6 +209,7 @@ func configure(raw []byte) error {
 		return errUnmarshal
 	}
 	cfg.ClassifierModel = strings.TrimSpace(cfg.ClassifierModel)
+	cfg.ClassifierFallbackModels = fallbackModels(cfg.ClassifierModel, cfg.ClassifierFallbackModels)
 	cfg.ClassifierPrompt = strings.TrimSpace(cfg.ClassifierPrompt)
 	cfg.TranscriptCharBudget = positiveOr(cfg.TranscriptCharBudget, defaultTranscriptCharBudget)
 	cfg.TranscriptEntryCharLimit = positiveOr(cfg.TranscriptEntryCharLimit, defaultTranscriptEntryCharLimit)
@@ -217,6 +219,25 @@ func configure(raw []byte) error {
 	}
 	currentConfig.Store(cfg)
 	return nil
+}
+
+// fallbackModels trims the backup reviewers and drops blanks, repeats and the primary reviewer.
+func fallbackModels(primary string, models []string) []string {
+	seen := map[string]bool{primary: true}
+	var out []string
+	for _, model := range models {
+		model = strings.TrimSpace(model)
+		if model != "" && !seen[model] {
+			seen[model] = true
+			out = append(out, model)
+		}
+	}
+	return out
+}
+
+// reviewers lists the reviewer models in the order they are tried.
+func (c *pluginConfig) reviewers() []string {
+	return append([]string{c.ClassifierModel}, c.ClassifierFallbackModels...)
 }
 
 func positiveOr(value, fallback int) int {
@@ -236,6 +257,7 @@ func pluginRegistration() registration {
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "classifier_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that reviews Claude Code auto mode tool calls. Empty turns reviews off."},
+				{Name: "classifier_fallback_models", Type: pluginapi.ConfigFieldTypeArray, Default: []string{}, Description: "Models tried in order when the reviewer call fails or is not routable. A refusal or an unusable reply does not move on."},
 				{Name: "classifier_prompt", Type: pluginapi.ConfigFieldTypeString, Description: "Replaces the reviewer's policy; the reply format is always appended."},
 				{Name: "transcript_char_budget", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultTranscriptCharBudget, Description: "Characters of conversation the reviewer reads."},
 				{Name: "transcript_entry_char_limit", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultTranscriptEntryCharLimit, Description: "Characters kept from each message, earlier tool call and compaction summary."},

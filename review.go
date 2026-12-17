@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"strings"
 	"time"
@@ -94,10 +95,15 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 	return encode([]any{map[string]any{"type": "dangerous_tool_use", "status": map[string]any{"type": "available", "tool_uses": toolUses}}})
 }
 
-// verdicts asks the reviewer about the complete calls; served is false when CPA cannot route the reviewer model.
+// verdicts asks the reviewer about the complete calls; served is false when CPA cannot route any reviewer model.
 // Attempts race within one budget; verdicts read by id, so any reply settles the pending set and a late wider reply is safe.
+// A failed call moves to the next of classifier_fallback_models, if any, within the same budget; a refusal does not.
 func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdict, bool) {
 	deadline := time.Now().Add(r.cfg.ReviewerTimeout)
+	models := r.cfg.reviewers()
+	current := 0
+	// routed is set once a reviewer failed for a reason other than a missing route.
+	routed := false
 	maxRetries := defaultReviewerMaxRetries
 	if r.cfg.ReviewerMaxRetries != nil {
 		maxRetries = *r.cfg.ReviewerMaxRetries
@@ -107,8 +113,9 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 	out := map[string]verdict{}
 	pending := uses
 	prevText := ""
-	// Buffered so a call left running after the review ends can still deliver and exit without blocking.
-	done := make(chan reviewOutcome, attempts)
+	// Buffered so a call left running after the review ends can still deliver and exit without blocking;
+	// each move to a fallback model adds one opening.
+	done := make(chan reviewOutcome, attempts+len(models)-1)
 	opened, live := 0, 0
 	var firstReply, lastReply []byte
 	var lastErr error
@@ -116,12 +123,28 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 	// A successful reply can carry a nil body, so consumed is tracked apart from firstReply.
 	rescued, consumed := false, false
 	open := func() {
-		body := r.requestBody(pending, prevText)
+		index, model := current, models[current]
+		body := r.requestBody(model, pending, prevText)
 		// Capture so a late worker never reads callHost after it is swapped.
 		host := callHost
 		opened++
 		live++
-		go func() { done <- r.callOnce(host, body, callbackID) }()
+		go func() {
+			o := r.callOnce(host, model, body, callbackID)
+			o.model = index
+			done <- o
+		}()
+	}
+	// fallBack moves to the next reviewer after a failed call, unless it was refused or none is left.
+	fallBack := func(failure string, err error, reply []byte) bool {
+		if failure == "refused" || current+1 >= len(models) {
+			return false
+		}
+		logWarning(callbackID, "auto mode reviewer failed, trying "+models[current+1]+": "+cmp.Or(failure, "not served by this proxy"), models[current], err, reply)
+		current++
+		attempts++
+		open()
+		return true
 	}
 	open()
 loop:
@@ -141,13 +164,25 @@ loop:
 		case o := <-done:
 			live--
 			if o.err != nil {
+				failure := failureReason(o.err)
+				// A reviewer already left behind for a fallback has no say in the review.
+				if o.model != current {
+					continue
+				}
 				lastErr = o.err
-				reason = failureReason(o.err)
-				// An unroutable model answers unsupported only before any reply; a later one keeps the verdicts.
-				if reason == "" && !consumed {
-					logWarning(callbackID, "auto mode reviewer is not served by this proxy", r.cfg.ClassifierModel, o.err, nil)
+				// A failure handed on to the next reviewer leaves no reason behind.
+				if fallBack(failure, o.err, nil) {
+					routed = routed || failure != ""
+					continue
+				}
+				// An unroutable model answers unsupported only before any reply, and only when no
+				// earlier reviewer was routed; otherwise the review keeps what it has.
+				if failure == "" && !consumed && !routed {
+					logWarning(callbackID, "auto mode reviewer is not served by this proxy", models[current], o.err, nil)
 					return nil, false
 				}
+				// A missing route after another reviewer was reached is an error for the calls still pending.
+				reason = cmp.Or(failure, "error")
 				break loop
 			}
 			if !consumed {
@@ -157,6 +192,10 @@ loop:
 			lastReply = o.body
 			text, callReason := replyText(o.body)
 			if callReason != "" {
+				if o.model == current && fallBack(callReason, nil, o.body) {
+					routed = true
+					continue
+				}
 				reason = callReason
 				break loop
 			}
@@ -200,13 +239,14 @@ loop:
 		if reason == "" {
 			reason = "error"
 		}
-		logWarning(callbackID, "auto mode reviewer gave no verdicts: "+reason, r.cfg.ClassifierModel, lastErr, lastReply)
+		logWarning(callbackID, "auto mode reviewer gave no verdicts: "+reason, models[current], lastErr, lastReply)
 	case evaluated < len(uses):
-		logWarning(callbackID, "auto mode reviewer gave unusable verdicts: "+encode(out), r.cfg.ClassifierModel, nil, firstReply)
+		logWarning(callbackID, "auto mode reviewer gave unusable verdicts: "+encode(out), models[current], nil, firstReply)
 	case rescued:
-		logWarning(callbackID, "auto mode reviewer reply needed repair or retry", r.cfg.ClassifierModel, nil, firstReply)
-	case opened > 1:
-		logWarning(callbackID, "auto mode reviewer was slow and got another attempt", r.cfg.ClassifierModel, nil, firstReply)
+		logWarning(callbackID, "auto mode reviewer reply needed repair or retry", models[current], nil, firstReply)
+	// Each move to a fallback model opened one attempt; only the rest were hedges.
+	case opened > 1+current:
+		logWarning(callbackID, "auto mode reviewer was slow and got another attempt", models[current], nil, firstReply)
 	}
 	return out, true
 }
@@ -231,12 +271,13 @@ func parseVerdicts(text string) (map[string]json.RawMessage, bool) {
 }
 
 type reviewOutcome struct {
-	body []byte
-	err  error
+	body  []byte
+	err   error
+	model int // index into the reviewer list
 }
 
 // requestBody renders the reviewer request for the pending calls, quoting the last unusable reply on a re-ask.
-func (r *review) requestBody(uses []*toolUse, prevText string) []byte {
+func (r *review) requestBody(model string, uses []*toolUse, prevText string) []byte {
 	system := policyPrompt + "\n\n" + replyFormatPrompt
 	if r.cfg.ClassifierPrompt != "" {
 		system = r.cfg.ClassifierPrompt + "\n\n" + replyFormatPrompt
@@ -248,23 +289,23 @@ func (r *review) requestBody(uses []*toolUse, prevText string) []byte {
 			"\nAnswer only the ids listed above; any other id below is already settled. Do not copy the shape of the reply below:\n" + prevText
 	}
 	return []byte(encode(map[string]any{
-		"model":      r.cfg.ClassifierModel,
+		"model":      model,
 		"messages":   []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}},
 		"max_tokens": reviewerMaxTokens,
 	}))
 }
 
 // host.model has no cancel; a call left running after the review ends finishes on its own.
-func (r *review) callOnce(host func(string, any) (json.RawMessage, error), body []byte, callbackID string) reviewOutcome {
+func (r *review) callOnce(host func(string, any) (json.RawMessage, error), model string, body []byte, callbackID string) reviewOutcome {
 	raw, errCall := host(pluginabi.MethodHostModelExecute, struct {
 		pluginapi.HostModelExecutionRequest
 		HostCallbackID string `json:"host_callback_id,omitempty"`
-	}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: r.cfg.ClassifierModel, Body: body}, callbackID})
+	}{pluginapi.HostModelExecutionRequest{EntryProtocol: "openai", ExitProtocol: "openai", Model: model, Body: body}, callbackID})
 	var resp pluginapi.HostModelExecutionResponse
 	if errCall == nil {
 		errCall = json.Unmarshal(raw, &resp)
 	}
-	return reviewOutcome{resp.Body, errCall}
+	return reviewOutcome{body: resp.Body, err: errCall}
 }
 
 // replyText is the first choice's content without a leading thinking block, or the reason for an error the

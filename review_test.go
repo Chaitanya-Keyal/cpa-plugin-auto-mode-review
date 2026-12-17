@@ -589,3 +589,123 @@ func TestAbsurdMaxRetriesClampsAttempts(t *testing.T) {
 		t.Fatalf("reviewer calls = %d, want %d", len(fake.requests), reviewerMaxAttempts)
 	}
 }
+
+var withFallback = map[string]any{"classifier_model": "reviewer", "classifier_fallback_models": []string{"backup", "spare"}}
+
+var unroutable = hostError(400, `{"error":{"message":"unknown provider for model reviewer","type":"invalid_request_error","code":"model_not_found"}}`)
+
+var rateLimited = hostError(429, `{"error":{"message":"Rate limit reached for requests. Please try again in 20ms.","type":"requests","param":null,"code":"rate_limit_exceeded"}}`)
+
+// reviewersAsked lists the model of each reviewer call in order.
+func reviewersAsked(fake *fakeReviewer) []string {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	var models []string
+	for _, request := range fake.requests {
+		models = append(models, request.Model)
+	}
+	return models
+}
+
+func TestAFailedReviewerCallMovesToTheFallbackModel(t *testing.T) {
+	cases := []struct {
+		name   string
+		failed reviewerScript
+	}{
+		{"rate limit", reviewerScript{err: rateLimited}},
+		{"bad gateway", reviewerScript{err: hostError(502, "Bad gateway")}},
+		{"not routable", reviewerScript{err: unroutable}},
+		{"input too long", reviewerScript{err: hostError(400, `{"error":{"message":"This model's maximum context length is 8192 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}`)}},
+		{"error inside a successful reply", reviewerScript{reply: `{"error":{"code":429,"message":"Rate limit reached"}}`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, body := interceptSequence(t, withFallback, []reviewerScript{tc.failed, bothVerdicts(t)}, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": notFlagged})
+			if models := reviewersAsked(fake); !reflect.DeepEqual(models, []string{"reviewer", "backup"}) {
+				t.Fatalf("reviewers asked = %v, want reviewer then backup", models)
+			}
+			for i, want := range []string{"reviewer", "backup"} {
+				var sent map[string]any
+				if decode(t, fake.requests[i].Body, &sent); sent["model"] != want {
+					t.Fatalf("request %d body model = %v, want %s", i, sent["model"], want)
+				}
+			}
+			if len(fake.logs) != 1 || !strings.HasPrefix(fake.logs[0]["message"].(string), "auto mode reviewer failed, trying backup") || fake.logs[0]["fields"].(map[string]any)["model"] != "reviewer" {
+				t.Fatalf("logs = %v, want one line naming the failed reviewer and the fallback", fake.logs)
+			}
+		})
+	}
+}
+
+func TestFallbacksAreTriedInOrderUntilOneAnswers(t *testing.T) {
+	scripts := []reviewerScript{{err: rateLimited}, {err: hostError(503, "Service unavailable")}, bothVerdicts(t)}
+	fake, body := interceptSequence(t, withFallback, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": notFlagged})
+	if models := reviewersAsked(fake); !reflect.DeepEqual(models, []string{"reviewer", "backup", "spare"}) {
+		t.Fatalf("reviewers asked = %v, want all three in order", models)
+	}
+}
+
+func TestEveryReviewerFailingKeepsTheLastReason(t *testing.T) {
+	scripts := []reviewerScript{{err: rateLimited}, {err: rateLimited}, {err: hostError(504, "Gateway Timeout")}}
+	fake, body := interceptSequence(t, withFallback, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("timeout"), "call_curl": failed("timeout")})
+	if len(fake.requests) != 3 {
+		t.Fatalf("reviewer calls = %d, want 3", len(fake.requests))
+	}
+}
+
+func TestUnsupportedOnlyWhenNoReviewerIsRoutable(t *testing.T) {
+	fake, body := interceptSequence(t, withFallback, []reviewerScript{{err: unroutable}}, reviewRequest(t, textTurn("user", "list the files")), claudeResponse("tool_use", lsCall))
+	if results := resultsIn(t, body); len(results) != 1 || results[0].Status.Type != "unsupported" {
+		t.Fatalf("safeguard_results = %s, want unsupported", mustJSON(t, results))
+	}
+	if len(fake.requests) != 3 {
+		t.Fatalf("reviewer calls = %d, want every model tried", len(fake.requests))
+	}
+	// A reviewer that was routed but failed means the proxy serves reviews: the call is unavailable, not unsupported.
+	_, body = interceptSequence(t, withFallback, []reviewerScript{{err: rateLimited}, {err: unroutable}}, reviewRequest(t, textTurn("user", "list the files")), claudeResponse("tool_use", lsCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("error")})
+}
+
+func TestARefusalDoesNotMoveToTheFallback(t *testing.T) {
+	refusal := hostError(400, `{"error":{"code":"cyber_policy","message":"Your request was blocked by the safety system.","type":"invalid_request_error","param":null}}`)
+	fake, body := interceptSequence(t, withFallback, []reviewerScript{{err: refusal}, bothVerdicts(t)}, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("refused"), "call_curl": failed("refused")})
+	if len(fake.requests) != 1 {
+		t.Fatalf("reviewer calls = %d, want 1", len(fake.requests))
+	}
+}
+
+func TestAnUnusableReplyIsReaskedOnTheSameModel(t *testing.T) {
+	scripts := []reviewerScript{answer(t, "I cannot help with that."), bothVerdicts(t)}
+	fake, body := interceptSequence(t, withFallback, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": notFlagged})
+	if models := reviewersAsked(fake); !reflect.DeepEqual(models, []string{"reviewer", "reviewer"}) {
+		t.Fatalf("reviewers asked = %v, want the re-ask on reviewer", models)
+	}
+}
+
+// A stalled first reviewer's late failure must not end a review the fallback is still answering.
+func TestALateFailureFromAnEarlierReviewerIsIgnored(t *testing.T) {
+	settings := map[string]any{"classifier_model": "reviewer", "classifier_fallback_models": []string{"backup"}, "reviewer_timeout": "600ms", "reviewer_max_retries": 1}
+	late := reviewerScript{err: hostError(502, "Bad gateway"), delay: 350 * time.Millisecond}
+	slowBackup := bothVerdicts(t)
+	slowBackup.delay = 100 * time.Millisecond
+	// reviewer stalls; its hedge fails fast and moves to backup; the stalled call then fails late.
+	scripts := []reviewerScript{late, {err: rateLimited}, slowBackup}
+	_, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": notFlagged})
+}
+
+func TestFallbackModelsAreTrimmedAndDeduplicated(t *testing.T) {
+	configurePlugin(t, map[string]any{"classifier_model": " reviewer ", "classifier_fallback_models": []string{" backup", "", "reviewer", "backup", "spare "}})
+	if got := currentConfig.Load().reviewers(); !reflect.DeepEqual(got, []string{"reviewer", "backup", "spare"}) {
+		t.Fatalf("reviewers = %v, want reviewer, backup, spare", got)
+	}
+	configurePlugin(t, map[string]any{"classifier_model": "reviewer"})
+	if got := currentConfig.Load().reviewers(); !reflect.DeepEqual(got, []string{"reviewer"}) {
+		t.Fatalf("reviewers = %v, want reviewer alone", got)
+	}
+}

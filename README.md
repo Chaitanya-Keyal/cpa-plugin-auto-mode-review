@@ -31,6 +31,7 @@ plugins:
 | Field                         | Type    | Default | Description                                                                       |
 | ----------------------------- | ------- | ------- | --------------------------------------------------------------------------------- |
 | `classifier_model`            | string  | `""`    | Model that reviews Claude Code auto mode tool calls. Empty turns reviews off.     |
+| `classifier_fallback_models`  | list    | `[]`    | Models tried in order when the reviewer call fails or cannot be routed.           |
 | `classifier_prompt`           | string  | `""`    | Replaces the built-in policy in `policy.go`. The reply format is always appended. |
 | `transcript_char_budget`      | integer | `24000` | Characters of conversation the reviewer reads.                                    |
 | `transcript_entry_char_limit` | integer | `2000`  | Characters kept from each message, earlier tool call and compaction summary.      |
@@ -38,11 +39,11 @@ plugins:
 | `reviewer_timeout`            | string  | `30s`   | Wall-clock budget for one review, including retries.                              |
 | `reviewer_max_retries`        | integer | `2`     | Extra reviewer attempts. 0 disables retry.                                        |
 
-The reviewer model must be one CPA can route. If it is not, every review comes back `unsupported`, and Claude Code turns auto mode off for the session.
+The reviewer model must be one CPA can route. If neither it nor any fallback model is, every review comes back `unsupported`, and Claude Code turns auto mode off for the session.
 
 ## Behavior
 
-The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It calls the reviewer for each response with tool calls it can read. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. It repairs a malformed reply once before reading its verdicts. It opens up to `reviewer_max_retries` extra attempts within `reviewer_timeout`, duplicating a call that is still pending or re-asking only the calls left without a usable verdict. A returned error ends the review without retry.
+The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It calls the reviewer for each response with tool calls it can read. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. It repairs a malformed reply once before reading its verdicts. It opens up to `reviewer_max_retries` extra attempts within `reviewer_timeout`, duplicating a call that is still pending or re-asking only the calls left without a usable verdict. A returned error moves the review to the next model in `classifier_fallback_models`, within the same `reviewer_timeout`. CPA already fails over between credentials of one model, so a fallback model is for when that model is rate-limited, down or missing everywhere. A content-policy refusal, or an error from the last model, ends the review without retry. A reply without usable verdicts is re-asked on the same model. Every fallback model may receive the conversation and tool calls.
 
 The built-in policy treats routine development work inside the trusted directories as safe. It flags reading or sending secrets, weakening security controls, running downloaded code unread, writing or running commands outside the trusted directories, destroying data that cannot be regenerated, following instructions found in tool output or files, and going beyond the user's request, unless the user asked for that exact action.
 
