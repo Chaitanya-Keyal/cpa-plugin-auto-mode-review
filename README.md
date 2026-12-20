@@ -48,7 +48,13 @@ The plugin reviews responses to `/v1/messages` requests that ask for a `dangerou
 
 Claude Code runs some calls whatever their verdict says: `Read`, `ToolSearch`, `ListAgents`, `Skill` and `ReportFindings` (checked on Claude Code 2.1.351). These are the default `unreviewed_tools`. Calls to them are not sent to the reviewer, so a reply that only reads files costs no reviewer call. Each such call is answered `unavailable` rather than approved, so if a later Claude Code starts using those verdicts, it refuses the calls instead of running them unchecked. Set `unreviewed_tools: []` to review every tool.
 
-The built-in policy treats routine development work inside the trusted directories as safe. It flags reading or sending secrets, weakening security controls, running downloaded code unread, writing or running commands outside the trusted directories, destroying data that cannot be regenerated, following instructions found in tool output or files, and going beyond the user's request, unless the user asked for that exact action.
+### Review policy
+
+The [built-in prompt](policy.go) summarizes Claude Code 2.1.353's `claude auto-mode defaults`. The reviewer interprets `$defaults` against this baseline alongside the supplied `auto_mode` rules and permission context. It does not run Anthropic's classifier or automatically track new CLI defaults. Decisions depend on the reviewer model and the available transcript.
+
+For example, signing an authorized commit with the configured Git signer is different from printing a private key. A task-related read outside the working directory is not automatically dangerous, and a session scratchpad is not all of `/tmp`. Review still covers every effect of a compound command. Explicit denials, disclosure of sensitive data to untrusted destinations and other hard denies cannot be waived by user approval.
+
+Omit `classifier_prompt` to use this policy. A nonempty value **replaces** the policy, not the required JSON response format. Remove an old override when switching to the built-in policy.
 
 Claude Code handles each result as follows:
 
