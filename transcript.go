@@ -2,7 +2,6 @@ package main
 
 import (
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/json"
@@ -19,6 +18,7 @@ type transcriptLine struct {
 	text     string
 	size     int
 	fromUser bool
+	question bool
 }
 
 func renderContext(raw json.RawMessage) string {
@@ -118,16 +118,41 @@ func messageLines(message claudeMessage, entryLimit, resultLimit int) []transcri
 	return lines
 }
 
-// A Claude Code reminder is not the user's own words, so it does not get the user's share of the budget.
+// Keep notices visible, but do not present them as the user's own words.
 func textLine(role, text string, limit int) transcriptLine {
+	trimmed := strings.TrimSpace(text)
 	if role != "user" {
-		return newLine(map[string]string{role: clipped(text, limit)}, false)
+		line := newLine(map[string]string{role: clipped(text, limit)}, false)
+		line.question = strings.HasSuffix(trimmed, "?") && utf8.RuneCountInString(text) <= limit
+		return line
 	}
-	fromUser := !strings.HasPrefix(strings.TrimLeftFunc(text, unicode.IsSpace), "<system-reminder>")
+	if end := noticeEnd(trimmed); end != "" {
+		role = "notice"
+		// Keep a possible correction in the user budget. A delimiter inside
+		// untrusted text is not proof the suffix came from a human.
+		if _, rest, found := strings.Cut(trimmed, end); found && strings.TrimSpace(rest) != "" {
+			role = "mixed_notice_and_user_text"
+		}
+	}
 	if runes := []rune(text); len(runes) > limit {
 		text = string(runes[:limit/2]) + " [middle truncated] " + string(runes[len(runes)-(limit-limit/2):])
 	}
-	return newLine(map[string]string{role: text}, fromUser)
+	return newLine(map[string]string{role: text}, role != "notice")
+}
+
+func noticeEnd(text string) string {
+	switch {
+	case strings.HasPrefix(text, "<system-reminder>"), strings.HasPrefix(text, "<system-reminder "):
+		return "</system-reminder>"
+	case strings.HasPrefix(text, "Another Claude session sent a message:\n<cross-session-message"),
+		strings.HasPrefix(text, "<cross-session-message "):
+		return "</cross-session-message>"
+	case strings.HasPrefix(text, "[Cross-session idle notice]"):
+		return "\n"
+	case strings.HasPrefix(text, "[Request interrupted by user]"), strings.HasPrefix(text, "[Request interrupted by user for tool use]"):
+		return "]"
+	}
+	return ""
 }
 
 func newLine(value any, fromUser bool) transcriptLine {
@@ -162,6 +187,14 @@ func linesWithinBudget(opening, later []transcriptLine, budget int) []string {
 		}
 		userCost += later[i].size + markerSize
 		kept[i] = true
+	}
+	// A reply like "yes" loses its scope without the question. Spend only the unused
+	// user share on adjacent questions, never displacing a later user correction.
+	for i := len(later) - 1; i > 0; i-- {
+		if kept[i] && later[i].fromUser && later[i-1].question && userCost+later[i-1].size <= forLater/2 {
+			kept[i-1] = true
+			userCost += later[i-1].size
+		}
 	}
 	newestStart, restCost := len(later), 0
 	for i := len(later) - 1; i >= 0; i-- {

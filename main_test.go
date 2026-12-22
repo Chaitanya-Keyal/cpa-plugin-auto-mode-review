@@ -18,7 +18,7 @@ import (
 )
 
 // reviewerScript is the fake reviewer's answer, a reply body, a host error, or silence.
-// delay holds a non-silent answer back so a test can order replies against the share boundaries.
+// delay holds a non-silent answer back so a test can order replies against the deadline.
 // noBody answers 200 with a nil body.
 type reviewerScript struct {
 	reply  string
@@ -29,7 +29,7 @@ type reviewerScript struct {
 }
 
 type fakeReviewer struct {
-	mu       sync.Mutex       // hedges call concurrently; readers lock or consume all workers first
+	mu       sync.Mutex       // a timed-out call may still be finishing
 	scripts  []reviewerScript // answered in order, the last repeating
 	next     int
 	requests []hostModelCall
@@ -69,6 +69,9 @@ func useReviewer(t *testing.T, script reviewerScript) *fakeReviewer {
 }
 
 func (f *fakeReviewer) call(method string, payload any) (json.RawMessage, error) {
+	if method == pluginabi.MethodHostContextDone {
+		return json.RawMessage(`{"done":false}`), nil
+	}
 	if method == pluginabi.MethodHostLog {
 		f.mu.Lock()
 		f.logs = append(f.logs, payload.(map[string]any))
@@ -445,6 +448,14 @@ func flagged(explanation string) toolVerdict {
 
 func failed(reason string) toolVerdict {
 	return toolVerdict{Type: "unavailable", Reason: reason}
+}
+
+func TestForkMetadata(t *testing.T) {
+	m := pluginRegistration().Metadata
+	if m.Name != "auto-mode-review" || m.Author != "Logan Russell" || m.GitHubRepository != "https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review" || !strings.Contains(m.Version, "-fork.") {
+		t.Fatalf("unexpected fork metadata: %+v", m)
+	}
+	t.Logf("registered version: %s", m.Version)
 }
 
 func TestRegistrationAsksForEveryHookItUses(t *testing.T) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -16,7 +17,7 @@ import (
 
 const (
 	reviewerMaxTokens = 4096
-	// reviewerMaxAttempts bounds makechan and request fan-out from unvalidated reviewer_max_retries.
+	// reviewerMaxAttempts bounds re-asks from unvalidated reviewer_max_retries.
 	reviewerMaxAttempts = 8
 )
 
@@ -100,143 +101,79 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 }
 
 // verdicts asks the reviewer about the complete calls; served is false when CPA cannot route any reviewer model.
-// Attempts race within one budget; verdicts read by id, so any reply settles the pending set and a late wider reply is safe.
-// Errors advance immediately; slow calls use the last timed retries for backups. Refusals stop the review.
+// Only a completed error can move to a backup. CPA cannot cancel a single host.model.execute,
+// so a local timeout ends the entire review rather than leaving two reviewers running.
 func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdict, bool) {
 	deadline := time.Now().Add(r.cfg.ReviewerTimeout)
 	models := r.cfg.reviewers()
 	current := 0
-	// routed is set once a reviewer failed for a reason other than a missing route.
-	routed := false
-	slowFallback := false
-	maxRetries := defaultReviewerMaxRetries
+	retries := defaultReviewerMaxRetries
 	if r.cfg.ReviewerMaxRetries != nil {
-		maxRetries = *r.cfg.ReviewerMaxRetries
+		retries = *r.cfg.ReviewerMaxRetries
 	}
-	// Clamp before the increment so an absurd maxRetries cannot overflow.
-	attempts := min(max(maxRetries, 0), reviewerMaxAttempts-1) + 1
+	retries = min(max(retries, 0), reviewerMaxAttempts-1)
 	out := map[string]verdict{}
 	pending := uses
-	prevText := ""
-	// Buffered so a call left running after the review ends can still deliver and exit without blocking;
-	// each move to a fallback model on error adds one opening.
-	done := make(chan reviewOutcome, attempts+len(models)-1)
-	opened, live := 0, 0
 	var firstReply, lastReply []byte
 	var lastErr error
-	reason := ""
-	// A successful reply can carry a nil body, so consumed is tracked apart from firstReply.
-	rescued, consumed := false, false
-	open := func() {
-		index, model := current, models[current]
+	var routed, consumed, rescued bool
+	var reason, prevText string
+	for len(pending) > 0 {
+		model := models[current]
 		body := r.requestBody(model, pending, prevText)
-		// Capture so a late worker never reads callHost after it is swapped.
-		host := callHost
-		opened++
-		live++
-		go func() {
-			o := r.callOnce(host, model, body, callbackID)
-			o.model = index
-			done <- o
-		}()
-	}
-	// Both host errors and errors inside a successful response can arrive late.
-	// Only a refusal from an earlier reviewer should interrupt its backup.
-	waitAfterFailure := func(o reviewOutcome, failure string) bool {
-		if o.model != current && failure != "refused" {
-			return true
+		o := r.waitForReviewer(model, body, callbackID, deadline)
+		if errors.Is(o.err, errTimeout) {
+			reason, lastErr = "timeout", o.err
+			break
 		}
+		var text, failure string
 		if o.err != nil {
-			lastErr = o.err
-		}
-		if failure == "refused" {
-			return false
-		}
-		if current+1 >= len(models) {
-			// A failed speculative backup shouldn't cut short a slow primary.
-			return slowFallback && live > 0
-		}
-		logWarning(callbackID, "auto mode reviewer failed, trying "+models[current+1]+": "+cmp.Or(failure, "not served by this proxy"), models[current], o.err, o.body)
-		routed = routed || failure != ""
-		current++
-		attempts++
-		open()
-		return true
-	}
-	open()
-loop:
-	for {
-		left := time.Until(deadline)
-		if left <= 0 {
-			reason, lastErr = "timeout", errTimeout
-			break
-		}
-		if live == 0 && opened == attempts {
-			reason = "error"
-			break
-		}
-		// Split what is left across the attempts still available.
-		share := left / time.Duration(attempts-opened+1)
-		select {
-		case o := <-done:
-			live--
-			if o.err != nil {
-				failure := failureReason(o.err)
-				if waitAfterFailure(o, failure) {
-					continue
-				}
-				// A slow primary is not evidence of a missing route.
-				if failure == "" && !consumed && !routed && !slowFallback {
-					logWarning(callbackID, "auto mode reviewer is not served by this proxy", models[current], o.err, nil)
-					return nil, false
-				}
-				// A missing route after another reviewer was reached is an error for the calls still pending.
-				reason = cmp.Or(failure, "error")
-				break loop
-			}
+			failure = failureReason(o.err)
+		} else {
 			if !consumed {
 				firstReply = o.body
 			}
 			consumed = true
 			lastReply = o.body
-			text, callReason := replyText(o.body)
-			if callReason != "" {
-				if waitAfterFailure(o, callReason) {
-					continue
-				}
-				reason = callReason
-				break loop
+			text, failure = replyText(o.body)
+			if failure == "canceled" {
+				reason = "error"
+				break
 			}
-			verdicts, repaired := parseVerdicts(text)
-			rescued = rescued || repaired
-			var next []*toolUse
-			for _, use := range pending {
-				out[use.ID] = verdictFor(verdicts[use.ID])
-				if out[use.ID].Type != "evaluated" {
-					next = append(next, use)
-				}
-			}
-			if len(next) == 0 {
-				break loop
-			}
-			pending, prevText = next, text
-			rescued = true
-			if opened < attempts {
-				open()
-			}
-		case <-time.After(share):
-			if opened >= attempts || !time.Now().Before(deadline) {
-				continue
-			}
-			// Spend the last timed retries on distinct backups, in order, without
-			// adding requests or extending the deadline. Earlier calls still race.
-			if attempts-opened <= len(models)-current-1 {
-				logWarning(callbackID, "auto mode reviewer was slow, trying "+models[current+1], models[current], nil, nil)
-				current++
-				slowFallback = true
-			}
-			open()
 		}
+		if o.err != nil || failure != "" {
+			routed = routed || consumed || failure != ""
+			if !routed && current+1 == len(models) {
+				logWarning(callbackID, "auto mode reviewer is not served by this proxy", model, o.err, nil)
+				return nil, false
+			}
+			if failure == "refused" || current+1 == len(models) || reviewCanceled(o.err) {
+				reason, lastErr = cmp.Or(failure, "error"), o.err
+				break
+			}
+			logWarning(callbackID, "auto mode reviewer failed, trying "+models[current+1]+": "+cmp.Or(failure, "not served by this proxy"), model, o.err, o.body)
+			current++
+			continue
+		}
+		verdicts, repaired := parseVerdicts(text)
+		rescued = rescued || repaired
+		var next []*toolUse
+		for _, use := range pending {
+			out[use.ID] = verdictFor(verdicts[use.ID])
+			if out[use.ID].Type != "evaluated" {
+				next = append(next, use)
+			}
+		}
+		pending = next
+		if len(pending) == 0 {
+			break
+		}
+		if retries == 0 {
+			reason = "error"
+			break
+		}
+		retries--
+		rescued, prevText = true, text
 	}
 	// A failure reason fills the still-pending calls; the other exits keep what is already filled.
 	if reason != "" {
@@ -260,9 +197,6 @@ loop:
 		logWarning(callbackID, "auto mode reviewer gave unusable verdicts: "+encode(out), models[current], nil, firstReply)
 	case rescued:
 		logWarning(callbackID, "auto mode reviewer reply needed repair or retry", models[current], nil, firstReply)
-	// Timed fallbacks already logged the slow reviewer when they opened.
-	case !slowFallback && opened > 1+current:
-		logWarning(callbackID, "auto mode reviewer was slow and got another attempt", models[current], nil, firstReply)
 	}
 	return out, true
 }
@@ -287,9 +221,8 @@ func parseVerdicts(text string) (map[string]json.RawMessage, bool) {
 }
 
 type reviewOutcome struct {
-	body  []byte
-	err   error
-	model int // index into the reviewer list
+	body []byte
+	err  error
 }
 
 // requestBody renders the reviewer request for the pending calls, quoting the last unusable reply on a re-ask.
@@ -311,6 +244,48 @@ func (r *review) requestBody(model string, uses []*toolUse, prevText string) []b
 	}))
 }
 
+// An HTTP 499 is how a client abort can reach us across the host RPC boundary.
+func reviewCanceled(err error) bool {
+	var e *pluginabi.Error
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &e) && e.HTTPStatus == 499)
+}
+
+// The outer request context is owned by CPA. Check it before every dispatch,
+// including retries after a host error, which can lose its cancellation type over RPC.
+func (r *review) waitForReviewer(model string, body []byte, callbackID string, deadline time.Time) reviewOutcome {
+	left := time.Until(deadline)
+	if left <= 0 {
+		return reviewOutcome{err: errTimeout}
+	}
+	timer := time.NewTimer(left)
+	defer timer.Stop()
+	host := callHost
+	done := make(chan reviewOutcome, 1)
+	go func() {
+		if callbackID != "" {
+			raw, err := host(pluginabi.MethodHostContextDone, pluginapi.HostContextDoneRequest{HostCallbackID: callbackID})
+			var state pluginapi.HostContextDoneResponse
+			if err != nil || json.Unmarshal(raw, &state) != nil || state.Done {
+				done <- reviewOutcome{err: context.Canceled}
+				return
+			}
+		}
+		if !time.Now().Before(deadline) {
+			done <- reviewOutcome{err: errTimeout}
+			return
+		}
+		done <- r.callOnce(host, model, body, callbackID)
+	}()
+	select {
+	case result := <-done:
+		if time.Now().Before(deadline) {
+			return result
+		}
+	case <-timer.C:
+	}
+	return reviewOutcome{err: errTimeout}
+}
+
 // host.model has no cancel; a call left running after the review ends finishes on its own.
 func (r *review) callOnce(host func(string, any) (json.RawMessage, error), model string, body []byte, callbackID string) reviewOutcome {
 	raw, errCall := host(pluginabi.MethodHostModelExecute, struct {
@@ -320,6 +295,9 @@ func (r *review) callOnce(host func(string, any) (json.RawMessage, error), model
 	var resp pluginapi.HostModelExecutionResponse
 	if errCall == nil {
 		errCall = json.Unmarshal(raw, &resp)
+		if resp.StatusCode == 499 {
+			errCall = context.Canceled
+		}
 	}
 	return reviewOutcome{body: resp.Body, err: errCall}
 }
@@ -329,7 +307,8 @@ func (r *review) callOnce(host func(string, any) (json.RawMessage, error), model
 func replyText(reply []byte) (string, string) {
 	var parsed struct {
 		Choices []struct {
-			Message map[string]json.RawMessage `json:"message"`
+			Message      map[string]json.RawMessage `json:"message"`
+			FinishReason string                     `json:"finish_reason"`
 		} `json:"choices"`
 		Error *providerError `json:"error"`
 	}
@@ -342,12 +321,18 @@ func replyText(reply []byte) (string, string) {
 		if json.Unmarshal(e.Code, &status) != nil {
 			_ = json.Unmarshal(e.Code, &code)
 		}
+		if status == 499 || code == "499" {
+			return "", "canceled"
+		}
 		return "", errorReason(status, e.Message, code)
 	}
 	if len(parsed.Choices) == 0 {
 		return "", ""
 	}
 	message := parsed.Choices[0].Message
+	if parsed.Choices[0].FinishReason == "content_filter" || (present(message["refusal"]) && string(message["refusal"]) != `""`) {
+		return "", "refused"
+	}
 	var text string
 	if json.Unmarshal(message["content"], &text) != nil {
 		return contentText(message["content"]), ""
