@@ -315,6 +315,30 @@ func TestReviewerContextKeepsThePolicyKeysAndTrimsGitState(t *testing.T) {
 	}
 }
 
+// Claude Code refuses the tools --tools leaves out by itself, and a reviewer shown those denies refused other tools too.
+func TestReviewerContextDropsOnlyToolsNarrowingDenies(t *testing.T) {
+	rule := func(name, source string) any { return map[string]any{"rule": name, "source": source} }
+	sshRule := map[string]any{"rule": "Read(~/.ssh/**)", "source": "projectSettings", "root": "/home/u", "pattern": "/.ssh"}
+	allow, ask := []any{rule("Skill(code-review)", "userSettings")}, []any{rule("Bash(git push:*)", "toolsNarrowing")}
+	narrowed := []any{rule("Bash", "toolsNarrowing"), rule("ListSkills", "toolsNarrowing")}
+	kept := []any{rule("Skill(deploy)", "userSettings"), sshRule, rule("WebFetch", "cliArg"), rule("Bash(rm:*)", "policySettings"), "Write"}
+	for name, tc := range map[string]struct{ deny, want any }{
+		"mixed":         {append(append([]any{narrowed[0]}, kept...), narrowed[1]), kept},
+		"only narrowed": {narrowed, []any{}},
+		"not a list":    {"toolsNarrowing", "toolsNarrowing"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			context := map[string]any{"rules": map[string]any{"allow": allow, "deny": tc.deny, "ask": ask}}
+			original := claudeRequest(t, []any{dangerousToolUse(context)}, textTurn("user", "load the API skill"))
+			fake, _ := intercept(t, withReviewer, answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`), original, claudeResponse("tool_use", lsCall))
+			want := map[string]any{"allow": allow, "deny": tc.want, "ask": ask}
+			if got := sentToReviewer(t, fake).context["rules"]; !reflect.DeepEqual(got, any(want)) {
+				t.Fatalf("rules = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestReviewerContextIsEmptyWhenItIsNotAnObject(t *testing.T) {
 	original := claudeRequest(t, []any{dangerousToolUse("not a mapping")}, textTurn("user", "set up the repo"))
 	fake, _ := intercept(t, withReviewer, answer(t, `{"verdicts":{"call_ls":{"flagged":false}}}`), original, claudeResponse("tool_use", lsCall))

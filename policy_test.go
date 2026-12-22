@@ -1,7 +1,6 @@
 package main
 
 import (
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -21,34 +20,9 @@ func TestCompactPolicyReachesReviewerWithSessionRules(t *testing.T) {
 			t.Errorf("expected %q in session context only", rule)
 		}
 	}
-	for _, guidance := range []string{"Never override a hard deny", "configured Git signing", "designated scratchpad", "A path outside cwd alone is not a denial"} {
+	for _, guidance := range []string{"Never override a hard deny", "configured Git signing", "designated scratchpad", "A path outside cwd alone is not a denial", "allowing one skill, command or path does not deny the others"} {
 		if !strings.Contains(in.system, guidance) {
 			t.Errorf("missing default guidance: %s", guidance)
 		}
 	}
-}
-
-// Claude Code lists the tools left out by --tools as toolsNarrowing denies. Next to an allow rule for one skill,
-// a reviewer read that as a ban on every other skill.
-func TestAnAllowRuleForOneSkillIsNotPresentedAsABanOnOthers(t *testing.T) {
-	rule := func(name, source string) any { return map[string]any{"rule": name, "source": source} }
-	rules := map[string]any{
-		"allow": []any{rule("Skill(code-review)", "userSettings")},
-		"deny":  []any{rule("Bash", "toolsNarrowing"), rule("Skill(deploy)", "userSettings")},
-		"ask":   []any{},
-	}
-	request := claudeRequest(t, []any{dangerousToolUse(map[string]any{"rules": rules})}, textTurn("user", "Use the API skill"))
-	reply := answer(t, `{"verdicts":{"call_api":{"flagged":false},"call_deploy":{"flagged":true,"explanation":"denied by Skill(deploy)"}}}`)
-	fake, body := intercept(t, withReviewer, reply, request, claudeResponse("tool_use",
-		toolUseBlock("call_api", "Skill", map[string]any{"skill": "claude-api"}), toolUseBlock("call_deploy", "Skill", map[string]any{"skill": "deploy"})))
-	in := sentToReviewer(t, fake)
-	if !reflect.DeepEqual(in.context["rules"], any(rules)) {
-		t.Fatalf("rules = %v, want every rule with its source: %v", in.context["rules"], rules)
-	}
-	for _, guidance := range []string{"Respect explicit deny and ask requirements", "allowing one skill, command or path does not deny the others", "only if that rule is listed"} {
-		if !strings.Contains(in.system, guidance) {
-			t.Errorf("missing rule guidance: %s", guidance)
-		}
-	}
-	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_api": notFlagged, "call_deploy": flagged("denied by Skill(deploy)")})
 }

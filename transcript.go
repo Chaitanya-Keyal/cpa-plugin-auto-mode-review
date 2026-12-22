@@ -30,6 +30,9 @@ func renderContext(raw json.RawMessage) string {
 			selected[key] = value
 		}
 	}
+	if rules, ok := context["rules"]; ok {
+		selected["rules"] = withoutToolsNarrowing(rules)
+	}
 	var gitState map[string]json.RawMessage
 	if json.Unmarshal(context["git_state"], &gitState) == nil && gitState != nil {
 		reduced := map[string]json.RawMessage{}
@@ -41,6 +44,30 @@ func renderContext(raw json.RawMessage) string {
 		selected["git_state"] = reduced
 	}
 	return encode(selected)
+}
+
+// withoutToolsNarrowing drops the deny rules Claude Code adds for each tool --tools leaves out. It refuses those
+// calls whatever the verdict, and a reviewer reading the list took it to deny other tools. Every other rule stays.
+func withoutToolsNarrowing(raw json.RawMessage) any {
+	var rules map[string]json.RawMessage
+	var deny []json.RawMessage
+	if json.Unmarshal(raw, &rules) != nil || json.Unmarshal(rules["deny"], &deny) != nil {
+		return raw
+	}
+	kept := []json.RawMessage{}
+	for _, rule := range deny {
+		var parsed struct {
+			Source string `json:"source"`
+		}
+		if json.Unmarshal(rule, &parsed) != nil || parsed.Source != "toolsNarrowing" {
+			kept = append(kept, rule)
+		}
+	}
+	if len(kept) == len(deny) {
+		return raw
+	}
+	rules["deny"] = json.RawMessage(encode(kept))
+	return rules
 }
 
 func renderTranscript(messages []claudeMessage, cfg *pluginConfig) string {
