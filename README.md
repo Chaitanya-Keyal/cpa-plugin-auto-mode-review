@@ -14,7 +14,9 @@ This is a fork of [lrussell887/cpa-plugin-auto-mode-review](https://github.com/l
 - uses a shorter built-in policy based on Claude Code's own auto mode defaults
 - tells the reviewer which text is a system notice or a message from another session, not the user's own words
 
-Both use the plugin ID `auto-mode-review`, so install only one. CPA's plugin store lists upstream's plugin and may offer it as an update; installing that replaces this fork.
+[ccp](https://github.com/Chaitanya-Keyal/cc-with-proxy), a Claude Code plugin, can send Claude Code's review requests to CPA with `proxy_reviews_auto_mode = true`. See [its setup section](https://github.com/Chaitanya-Keyal/cc-with-proxy#proxy-side-auto-mode-review).
+
+This fork and upstream use the same plugin ID, `auto-mode-review`, so install only one. CPA's plugin store lists upstream's plugin and may offer it as an update; installing that replaces this fork.
 
 ## Installing
 
