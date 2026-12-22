@@ -101,7 +101,7 @@ type pluginConfig struct {
 // defaultUnreviewedTools are the tools whose verdict Claude Code does not use: it runs a call to one
 // of them even when the review flags it (checked against Claude Code 2.1.351). They only read,
 // look up or report, so reviewing them costs a reviewer call that changes nothing.
-var defaultUnreviewedTools = []string{"Read", "ToolSearch", "ListAgents", "Skill", "ReportFindings"}
+var defaultUnreviewedTools = []string{"Read", "ToolSearch", "ListAgents", "ReportFindings"}
 
 type registration struct {
 	SchemaVersion uint32             `json:"schema_version"`

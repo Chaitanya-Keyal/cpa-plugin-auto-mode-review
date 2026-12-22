@@ -713,12 +713,22 @@ func TestFallbackModelsAreTrimmedAndDeduplicated(t *testing.T) {
 var readCall = toolUseBlock("call_read", "Read", map[string]any{"file_path": "/work/README.md"})
 
 func TestCallsToUnreviewedToolsSkipTheReviewer(t *testing.T) {
-	skill := toolUseBlock("call_skill", "Skill", map[string]any{"skill": "init"})
-	fake, body := intercept(t, withReviewer, bothVerdicts(t), reviewRequest(t, textTurn("user", "read it")), claudeResponse("tool_use", readCall, skill))
+	search := toolUseBlock("call_search", "ToolSearch", map[string]any{"query": "files"})
+	fake, body := intercept(t, withReviewer, bothVerdicts(t), reviewRequest(t, textTurn("user", "read it")), claudeResponse("tool_use", readCall, search))
 	if len(fake.requests) != 0 {
 		t.Fatalf("reviewer calls = %d, want 0", len(fake.requests))
 	}
-	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_read": failed("error"), "call_skill": failed("error")})
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_read": failed("error"), "call_search": failed("error")})
+}
+
+func TestSkillAndBashAreReviewedTogetherByDefault(t *testing.T) {
+	skill := toolUseBlock("call_skill", "Skill", map[string]any{"skill": "init"})
+	reply := answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_skill":{"flagged":true,"explanation":"not requested"}}}`)
+	fake, body := intercept(t, withReviewer, reply, reviewRequest(t, textTurn("user", "list files")), claudeResponse("tool_use", skill, lsCall))
+	if calls := sentToReviewer(t, fake).calls; len(calls) != 2 || calls[0].ID != "call_skill" || calls[1].ID != "call_ls" {
+		t.Fatalf("calls = %+v, want call_skill and call_ls", calls)
+	}
+	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_skill": flagged("not requested"), "call_ls": notFlagged})
 }
 
 func TestOnlyReviewedCallsGoToTheReviewer(t *testing.T) {
