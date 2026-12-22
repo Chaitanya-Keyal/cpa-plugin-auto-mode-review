@@ -374,7 +374,7 @@ func sentToReviewer(t *testing.T, fake *fakeReviewer) reviewerInput {
 		for key, value := range entry {
 			parsed := transcriptEntry{kind: key}
 			switch key {
-			case "user", "assistant", "tool_result", "conversation_summary":
+			case "user", "assistant", "tool_result", "conversation_summary", "notice", "mixed_notice_and_user_text":
 				decode(t, value, &parsed.text)
 			case "assistant_tool_call":
 				var call struct {
