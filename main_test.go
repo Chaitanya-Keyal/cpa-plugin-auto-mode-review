@@ -452,7 +452,7 @@ func failed(reason string) toolVerdict {
 
 func TestForkMetadata(t *testing.T) {
 	m := pluginRegistration().Metadata
-	if m.Name != "auto-mode-review" || m.Author != "Logan Russell" || m.GitHubRepository != "https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review" || !strings.Contains(m.Version, "-fork.") {
+	if m.Name != "auto-mode-review" || m.Author != "Logan Russell" || m.GitHubRepository != "https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review" || !strings.HasPrefix(m.Version, "0.3.0") {
 		t.Fatalf("unexpected fork metadata: %+v", m)
 	}
 	t.Logf("registered version: %s", m.Version)
