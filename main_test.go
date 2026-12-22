@@ -450,6 +450,14 @@ func failed(reason string) toolVerdict {
 	return toolVerdict{Type: "unavailable", Reason: reason}
 }
 
+func TestForkMetadata(t *testing.T) {
+	m := pluginRegistration().Metadata
+	if m.Name != "auto-mode-review" || m.Author != "Logan Russell" || m.GitHubRepository != "https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review" || !strings.Contains(m.Version, "-fork.") {
+		t.Fatalf("unexpected fork metadata: %+v", m)
+	}
+	t.Logf("registered version: %s", m.Version)
+}
+
 func TestRegistrationAsksForEveryHookItUses(t *testing.T) {
 	var registration struct {
 		Capabilities map[string]bool `json:"capabilities"`

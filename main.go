@@ -270,9 +270,9 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             pluginName,
-			Version:          "0.2.4",
+			Version:          "0.2.4-fork.dev",
 			Author:           "Logan Russell",
-			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
+			GitHubRepository: "https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "classifier_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that reviews Claude Code auto mode tool calls. Empty turns reviews off."},
 				{Name: "classifier_fallback_models", Type: pluginapi.ConfigFieldTypeArray, Default: []string{}, Description: "Models tried in order after a reviewer returns an error. A refusal stops the review."},
@@ -286,6 +286,7 @@ func pluginRegistration() registration {
 			},
 		},
 	}
+	r.Metadata.Version = forkVersion(r.Metadata.Version)
 	r.Capabilities.ResponseInterceptor = true
 	r.Capabilities.StreamChunkInterceptor = true
 	r.Capabilities.RequestLifecyclePlugin = true
