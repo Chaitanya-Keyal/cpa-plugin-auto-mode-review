@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -44,9 +45,11 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.goos == 'darwin' && '12.0' || '' }}
         run: |
           set -eu
-          [ "$GITHUB_REF_TYPE" = tag ] || { echo "run this workflow on a v* tag" >&2; exit 1; }
-          version=${GITHUB_REF_NAME#v}
-          grep -Eq "Version:[[:space:]]+\"${version}\"" main.go || { echo "main.go Version literal != tag ${GITHUB_REF_NAME}; set it to ${version}" >&2; exit 1; }
+          version=$(sed -nE 's/^[[:space:]]*Version:[[:space:]]+"([^"]+)".*/\1/p' main.go)
+          [ -n "$version" ] || { echo "no Version literal in main.go" >&2; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "main.go Version ${version} != tag ${GITHUB_REF_NAME}" >&2; exit 1
+          fi
           go vet ./...
           set -- -count=1 -shuffle=on
           # The race detector does not support windows/arm64.
@@ -66,6 +69,7 @@ jobs:
   release:
     name: Release
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     permissions:
       contents: write
