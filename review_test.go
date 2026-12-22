@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -190,6 +191,7 @@ func TestReplyReadsAnErrorObjectInsideASuccessfulReply(t *testing.T) {
 		want  toolVerdict
 	}{
 		{"timeout status", map[string]any{"error": map[string]any{"code": 504, "message": "upstream failed"}}, failed("timeout")},
+		{"refusal code takes precedence", map[string]any{"error": map[string]any{"code": "cyber_policy", "message": "Request timed out"}}, failed("refused")},
 		{"context window message", map[string]any{"error": map[string]any{"code": 500, "message": "This model's maximum context length is 8192 tokens"}}, failed("input_too_long")},
 		{"empty error beside choices", map[string]any{"error": map[string]any{}, "choices": []any{map[string]any{"index": 0, "finish_reason": "stop",
 			"message": map[string]any{"role": "assistant", "content": verdicts}}}}, notFlagged},
@@ -508,7 +510,7 @@ func TestSlowFirstReplyIsUsedEvenAfterAHedgeOpens(t *testing.T) {
 func TestNonPositiveMaxRetriesKeepsOneAttemptAndOpensNoHedge(t *testing.T) {
 	for name, retries := range map[string]int{"zero": 0, "negative": -1} {
 		t.Run(name, func(t *testing.T) {
-			settings := map[string]any{"classifier_model": "reviewer", "reviewer_timeout": "150ms", "reviewer_max_retries": retries}
+			settings := map[string]any{"classifier_model": "reviewer", "classifier_fallback_models": []string{"backup"}, "reviewer_timeout": "150ms", "reviewer_max_retries": retries}
 			scripts := []reviewerScript{{silent: true}, bothVerdicts(t)}
 			_, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
 			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("timeout"), "call_curl": failed("timeout")})
@@ -638,6 +640,58 @@ func TestAFailedReviewerCallMovesToTheFallbackModel(t *testing.T) {
 	}
 }
 
+func TestSlowReviewerUsesFinalRetriesForFallbacks(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fallbacks []string
+		want      []string
+	}{
+		{"one backup", []string{"backup"}, []string{"reviewer", "reviewer", "backup"}},
+		{"two backups", []string{"backup", "spare"}, []string{"reviewer", "backup", "spare"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				settings := map[string]any{"classifier_model": "reviewer", "classifier_fallback_models": tc.fallbacks, "reviewer_timeout": "300ms"}
+				reply := answer(t, `{"verdicts":{"call_ls":{"flagged":false},"call_curl":{"flagged":true,"explanation":"unsafe"}}}`)
+				scripts := []reviewerScript{{silent: true}, {silent: true}, reply}
+				start := time.Now()
+				fake, body := interceptSequence(t, settings, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+				wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": notFlagged, "call_curl": flagged("unsafe")})
+				if models := reviewersAsked(fake); !reflect.DeepEqual(models, tc.want) || time.Since(start) != 200*time.Millisecond {
+					t.Fatalf("reviewers = %v after %v, want %v after 200ms", models, time.Since(start), tc.want)
+				}
+			})
+		})
+	}
+}
+
+func TestSlowReviewerAndFallbackRace(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		primary, backup reviewerScript
+		want            toolVerdict
+	}{
+		{"late refusal", reviewerScript{err: hostError(400, `{"error":{"code":"cyber_policy"}}`), delay: 200 * time.Millisecond}, reviewerScript{silent: true}, failed("refused")},
+		{"late in-body refusal", reviewerScript{reply: policyRefusal, delay: 200 * time.Millisecond}, reviewerScript{reply: bothVerdicts(t).reply, delay: 100 * time.Millisecond}, failed("refused")},
+		{"late provider error", reviewerScript{reply: `{"error":{"code":503,"message":"busy"}}`, delay: 200 * time.Millisecond}, reviewerScript{reply: bothVerdicts(t).reply, delay: 100 * time.Millisecond}, notFlagged},
+		{"missing backup", reviewerScript{reply: bothVerdicts(t).reply, delay: 200 * time.Millisecond}, reviewerScript{err: unroutable}, notFlagged},
+		{"both silent", reviewerScript{silent: true}, reviewerScript{silent: true}, failed("timeout")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Let any delayed loser finish before the virtual clock stops.
+				defer time.Sleep(300 * time.Millisecond)
+				settings := map[string]any{"classifier_model": "reviewer", "classifier_fallback_models": []string{"backup"}, "reviewer_timeout": "300ms", "reviewer_max_retries": 1}
+				fake, body := interceptSequence(t, settings, []reviewerScript{tc.primary, tc.backup}, reviewRequest(t, textTurn("user", "list files")), claudeResponse("tool_use", lsCall))
+				wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": tc.want})
+				if models := reviewersAsked(fake); !reflect.DeepEqual(models, []string{"reviewer", "backup"}) {
+					t.Fatalf("reviewers = %v, want reviewer then backup", models)
+				}
+			})
+		})
+	}
+}
+
 func TestFallbacksAreTriedInOrderUntilOneAnswers(t *testing.T) {
 	scripts := []reviewerScript{{err: rateLimited}, {err: hostError(503, "Service unavailable")}, bothVerdicts(t)}
 	fake, body := interceptSequence(t, withFallback, scripts, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
@@ -669,12 +723,21 @@ func TestUnsupportedOnlyWhenNoReviewerIsRoutable(t *testing.T) {
 	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("error")})
 }
 
+const policyRefusal = `{"error":{"code":"cyber_policy","message":"Your request was blocked by the safety system.","type":"invalid_request_error","param":null}}`
+
 func TestARefusalDoesNotMoveToTheFallback(t *testing.T) {
-	refusal := hostError(400, `{"error":{"code":"cyber_policy","message":"Your request was blocked by the safety system.","type":"invalid_request_error","param":null}}`)
-	fake, body := interceptSequence(t, withFallback, []reviewerScript{{err: refusal}, bothVerdicts(t)}, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
-	wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("refused"), "call_curl": failed("refused")})
-	if len(fake.requests) != 1 {
-		t.Fatalf("reviewer calls = %d, want 1", len(fake.requests))
+	for name, refusal := range map[string]reviewerScript{
+		"host error":             {err: hostError(400, policyRefusal)},
+		"in-body error":          {reply: policyRefusal},
+		"in-body content policy": {reply: `{"error":{"code":"content_policy_violation","type":"invalid_request_error"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake, body := interceptSequence(t, withFallback, []reviewerScript{refusal, bothVerdicts(t)}, reviewRequest(t, textTurn("user", "install it")), claudeResponse("tool_use", lsCall, curlCall))
+			wantVerdicts(t, toolUsesIn(t, resultsIn(t, body)), map[string]toolVerdict{"call_ls": failed("refused"), "call_curl": failed("refused")})
+			if len(fake.requests) != 1 {
+				t.Fatalf("reviewer calls = %d, want 1", len(fake.requests))
+			}
+		})
 	}
 }
 
@@ -689,7 +752,7 @@ func TestAnUnusableReplyIsReaskedOnTheSameModel(t *testing.T) {
 
 // A stalled first reviewer's late failure must not end a review the fallback is still answering.
 func TestALateFailureFromAnEarlierReviewerIsIgnored(t *testing.T) {
-	settings := map[string]any{"classifier_model": "reviewer", "classifier_fallback_models": []string{"backup"}, "reviewer_timeout": "600ms", "reviewer_max_retries": 1}
+	settings := map[string]any{"classifier_model": "reviewer", "classifier_fallback_models": []string{"backup"}, "reviewer_timeout": "900ms", "reviewer_max_retries": 2}
 	late := reviewerScript{err: hostError(502, "Bad gateway"), delay: 350 * time.Millisecond}
 	slowBackup := bothVerdicts(t)
 	slowBackup.delay = 100 * time.Millisecond

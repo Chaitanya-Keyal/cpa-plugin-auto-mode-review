@@ -31,7 +31,7 @@ plugins:
 | Field                         | Type    | Default | Description                                                                       |
 | ----------------------------- | ------- | ------- | --------------------------------------------------------------------------------- |
 | `classifier_model`            | string  | `""`    | Model that reviews Claude Code auto mode tool calls. Empty turns reviews off.     |
-| `classifier_fallback_models`  | list    | `[]`    | Models tried in order when the reviewer call fails or cannot be routed.           |
+| `classifier_fallback_models`  | list    | `[]`    | Models tried in order on errors or the last timed retries of a slow review.      |
 | `unreviewed_tools`            | list    | see below | Tools never sent to the reviewer. An empty list reviews every tool.            |
 | `classifier_prompt`           | string  | `""`    | Replaces the built-in policy in `policy.go`. The reply format is always appended. |
 | `transcript_char_budget`      | integer | `24000` | Characters of conversation the reviewer reads.                                    |
@@ -44,7 +44,11 @@ The reviewer model must be one CPA can route. If neither it nor any fallback mod
 
 ## Behavior
 
-The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It calls the reviewer for each response with tool calls it can read. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. It repairs a malformed reply once before reading its verdicts. It opens up to `reviewer_max_retries` extra attempts within `reviewer_timeout`, duplicating a call that is still pending or re-asking only the calls left without a usable verdict. A returned error moves the review to the next model in `classifier_fallback_models`, within the same `reviewer_timeout`. CPA already fails over between credentials of one model, so a fallback model is for when that model is rate-limited, down or missing everywhere. A content-policy refusal, or an error from the last model, ends the review without retry. A reply without usable verdicts is re-asked on the same model. Every fallback model may receive the conversation and tool calls.
+The plugin reviews responses to `/v1/messages` requests that ask for a `dangerous_tool_use` review. Other requests pass through unchanged, as does a response that already carries `safeguard_results`. It calls the reviewer for each response with tool calls it can read. The call includes the session details Claude Code sends with the request (working directory, trusted directories, permission rules, git state), the conversation within the limits above, and the tool calls. It repairs a malformed reply once before reading its verdicts. Only calls still missing a usable verdict are retried.
+
+All attempts share `reviewer_timeout`. When a reviewer is slow, the plugin uses the last timed retries for `classifier_fallback_models` in order. With the defaults and one backup, a silent primary gets calls at 0 and 10 seconds, then the backup gets a call at 20 seconds. With two backups, they get calls at 10 and 20 seconds instead. Earlier attempts can still answer until the 30-second deadline. Set `reviewer_max_retries: 0` to disable timed retries and re-asks.
+
+If the current reviewer returns an error, the plugin tries the next model immediately, even with retries disabled. A content-policy refusal stops the review. The plugin re-asks the same model for unusable replies if retries remain. Every fallback model may receive the conversation and tool calls.
 
 The default `unreviewed_tools` are `Read`, `ToolSearch`, `ListAgents` and `ReportFindings`. Claude Code 2.1.351 ran these calls regardless of their verdicts. The plugin skips the reviewer for them and returns `unavailable` rather than approving them, so a client that requires a verdict refuses the call instead of running it unchecked. Set `unreviewed_tools: []` to review every tool.
 

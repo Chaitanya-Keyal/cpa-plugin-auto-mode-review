@@ -101,13 +101,14 @@ func (r *review) results(uses []*toolUse, callbackID string) string {
 
 // verdicts asks the reviewer about the complete calls; served is false when CPA cannot route any reviewer model.
 // Attempts race within one budget; verdicts read by id, so any reply settles the pending set and a late wider reply is safe.
-// A failed call moves to the next of classifier_fallback_models, if any, within the same budget; a refusal does not.
+// Errors advance immediately; slow calls use the last timed retries for backups. Refusals stop the review.
 func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdict, bool) {
 	deadline := time.Now().Add(r.cfg.ReviewerTimeout)
 	models := r.cfg.reviewers()
 	current := 0
 	// routed is set once a reviewer failed for a reason other than a missing route.
 	routed := false
+	slowFallback := false
 	maxRetries := defaultReviewerMaxRetries
 	if r.cfg.ReviewerMaxRetries != nil {
 		maxRetries = *r.cfg.ReviewerMaxRetries
@@ -118,7 +119,7 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 	pending := uses
 	prevText := ""
 	// Buffered so a call left running after the review ends can still deliver and exit without blocking;
-	// each move to a fallback model adds one opening.
+	// each move to a fallback model on error adds one opening.
 	done := make(chan reviewOutcome, attempts+len(models)-1)
 	opened, live := 0, 0
 	var firstReply, lastReply []byte
@@ -139,12 +140,24 @@ func (r *review) verdicts(uses []*toolUse, callbackID string) (map[string]verdic
 			done <- o
 		}()
 	}
-	// fallBack moves to the next reviewer after a failed call, unless it was refused or none is left.
-	fallBack := func(failure string, err error, reply []byte) bool {
-		if failure == "refused" || current+1 >= len(models) {
+	// Both host errors and errors inside a successful response can arrive late.
+	// Only a refusal from an earlier reviewer should interrupt its backup.
+	waitAfterFailure := func(o reviewOutcome, failure string) bool {
+		if o.model != current && failure != "refused" {
+			return true
+		}
+		if o.err != nil {
+			lastErr = o.err
+		}
+		if failure == "refused" {
 			return false
 		}
-		logWarning(callbackID, "auto mode reviewer failed, trying "+models[current+1]+": "+cmp.Or(failure, "not served by this proxy"), models[current], err, reply)
+		if current+1 >= len(models) {
+			// A failed speculative backup shouldn't cut short a slow primary.
+			return slowFallback && live > 0
+		}
+		logWarning(callbackID, "auto mode reviewer failed, trying "+models[current+1]+": "+cmp.Or(failure, "not served by this proxy"), models[current], o.err, o.body)
+		routed = routed || failure != ""
 		current++
 		attempts++
 		open()
@@ -158,8 +171,8 @@ loop:
 			reason, lastErr = "timeout", errTimeout
 			break
 		}
-		// Exhausted openings with nothing in flight keep the filled "error"; only the deadline marks "timeout".
 		if live == 0 && opened == attempts {
+			reason = "error"
 			break
 		}
 		// Split what is left across the attempts still available.
@@ -169,19 +182,11 @@ loop:
 			live--
 			if o.err != nil {
 				failure := failureReason(o.err)
-				// A reviewer already left behind for a fallback has no say in the review.
-				if o.model != current {
+				if waitAfterFailure(o, failure) {
 					continue
 				}
-				lastErr = o.err
-				// A failure handed on to the next reviewer leaves no reason behind.
-				if fallBack(failure, o.err, nil) {
-					routed = routed || failure != ""
-					continue
-				}
-				// An unroutable model answers unsupported only before any reply, and only when no
-				// earlier reviewer was routed; otherwise the review keeps what it has.
-				if failure == "" && !consumed && !routed {
+				// A slow primary is not evidence of a missing route.
+				if failure == "" && !consumed && !routed && !slowFallback {
 					logWarning(callbackID, "auto mode reviewer is not served by this proxy", models[current], o.err, nil)
 					return nil, false
 				}
@@ -196,8 +201,7 @@ loop:
 			lastReply = o.body
 			text, callReason := replyText(o.body)
 			if callReason != "" {
-				if o.model == current && fallBack(callReason, nil, o.body) {
-					routed = true
+				if waitAfterFailure(o, callReason) {
 					continue
 				}
 				reason = callReason
@@ -221,9 +225,17 @@ loop:
 				open()
 			}
 		case <-time.After(share):
-			if opened < attempts {
-				open()
+			if opened >= attempts || !time.Now().Before(deadline) {
+				continue
 			}
+			// Spend the last timed retries on distinct backups, in order, without
+			// adding requests or extending the deadline. Earlier calls still race.
+			if attempts-opened <= len(models)-current-1 {
+				logWarning(callbackID, "auto mode reviewer was slow, trying "+models[current+1], models[current], nil, nil)
+				current++
+				slowFallback = true
+			}
+			open()
 		}
 	}
 	// A failure reason fills the still-pending calls; the other exits keep what is already filled.
@@ -248,8 +260,8 @@ loop:
 		logWarning(callbackID, "auto mode reviewer gave unusable verdicts: "+encode(out), models[current], nil, firstReply)
 	case rescued:
 		logWarning(callbackID, "auto mode reviewer reply needed repair or retry", models[current], nil, firstReply)
-	// Each move to a fallback model opened one attempt; only the rest were hedges.
-	case opened > 1+current:
+	// Timed fallbacks already logged the slow reviewer when they opened.
+	case !slowFallback && opened > 1+current:
 		logWarning(callbackID, "auto mode reviewer was slow and got another attempt", models[current], nil, firstReply)
 	}
 	return out, true
@@ -326,8 +338,11 @@ func replyText(reply []byte) (string, string) {
 	}
 	if e := parsed.Error; e != nil && (e.Message != "" || present(e.Code)) {
 		var status int
-		_ = json.Unmarshal(e.Code, &status)
-		return "", errorReason(status, e.Message, "")
+		var code string
+		if json.Unmarshal(e.Code, &status) != nil {
+			_ = json.Unmarshal(e.Code, &code)
+		}
+		return "", errorReason(status, e.Message, code)
 	}
 	if len(parsed.Choices) == 0 {
 		return "", ""
@@ -387,10 +402,10 @@ func failureReason(err error) string {
 func errorReason(status int, text, code string) string {
 	lower := strings.ToLower(text)
 	switch {
+	case code == "cyber_policy" || code == "content_policy_violation":
+		return "refused"
 	case containsAny(text, "Request Timeout Error", "Request timed out", "Timed out generating response", "The read operation timed out"):
 		return "timeout"
-	case code == "cyber_policy":
-		return "refused"
 	case (status == 429 && bare429.MatchString(text)) || rateLimit.MatchString(lower) || strings.Contains(lower, "service tier capacity exceeded"):
 		return "error"
 	case contextWindowExceeded(lower):

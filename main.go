@@ -275,7 +275,7 @@ func pluginRegistration() registration {
 			GitHubRepository: "https://github.com/lrussell887/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "classifier_model", Type: pluginapi.ConfigFieldTypeString, Description: "Model that reviews Claude Code auto mode tool calls. Empty turns reviews off."},
-				{Name: "classifier_fallback_models", Type: pluginapi.ConfigFieldTypeArray, Default: []string{}, Description: "Models tried in order when the reviewer call fails or is not routable. A refusal or an unusable reply does not move on."},
+				{Name: "classifier_fallback_models", Type: pluginapi.ConfigFieldTypeArray, Default: []string{}, Description: "Models tried in order on errors or the last timed retries of a slow review. A refusal stops the review."},
 				{Name: "unreviewed_tools", Type: pluginapi.ConfigFieldTypeArray, Default: defaultUnreviewedTools, Description: "Tools never sent to the reviewer; their calls are answered unavailable. An empty list reviews every tool."},
 				{Name: "classifier_prompt", Type: pluginapi.ConfigFieldTypeString, Description: "Replaces the reviewer's policy; the reply format is always appended."},
 				{Name: "transcript_char_budget", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultTranscriptCharBudget, Description: "Characters of conversation the reviewer reads."},
