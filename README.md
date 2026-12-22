@@ -4,6 +4,22 @@ A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) (CPA) plugin that 
 
 Auto mode requests a review of each tool call through the `safeguards` request field and expects the verdicts in the response's `safeguard_results`. When CPA routes Claude Code to other models, nothing answers that request, and Claude Code denies every action that needs a review. This plugin reviews each response's tool calls with a reviewer model that CPA routes like any other request, and writes the verdicts where Claude Code expects them.
 
+## About this fork
+
+This is a fork of [lrussell887/cpa-plugin-auto-mode-review](https://github.com/lrussell887/cpa-plugin-auto-mode-review). Compared with upstream v0.2.4, it:
+
+- tries backup reviewers (`classifier_fallback_models`) when a reviewer returns an error
+- runs one reviewer at a time, with 90 seconds for the whole review by default
+- skips the reviewer for tools whose verdict Claude Code ignores (`unreviewed_tools`)
+- uses a shorter built-in policy based on Claude Code's own auto mode defaults
+- tells the reviewer which text is a system notice or a message from another session, not the user's own words
+
+Both use the plugin ID `auto-mode-review`, so install only one. CPA's plugin store lists upstream's plugin and may offer it as an update; installing that replaces this fork.
+
+## Installing
+
+Download the zip for CPA's system and processor from [this fork's releases](https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review/releases) and unpack it. `checksums.txt` there lists each zip's SHA-256. The Linux builds need glibc 2.35 or newer. Then follow [Configuration](#configuration), or build it yourself first.
+
 ## Building
 
 Requires: Go 1.26.10 or newer and a C compiler.
