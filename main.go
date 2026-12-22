@@ -270,7 +270,7 @@ func pluginRegistration() registration {
 		SchemaVersion: pluginabi.SchemaVersion,
 		Metadata: pluginapi.Metadata{
 			Name:             pluginName,
-			Version:          "0.2.4-fork.dev",
+			Version:          "0.2.5-fork.1",
 			Author:           "Logan Russell",
 			GitHubRepository: "https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review",
 			ConfigFields: []pluginapi.ConfigField{
