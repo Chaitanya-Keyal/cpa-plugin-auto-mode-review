@@ -374,7 +374,7 @@ func sentToReviewer(t *testing.T, fake *fakeReviewer) reviewerInput {
 		for key, value := range entry {
 			parsed := transcriptEntry{kind: key}
 			switch key {
-			case "user", "assistant", "tool_result", "conversation_summary":
+			case "user", "assistant", "tool_result", "conversation_summary", "notice", "mixed_notice_and_user_text":
 				decode(t, value, &parsed.text)
 			case "assistant_tool_call":
 				var call struct {
@@ -452,7 +452,7 @@ func failed(reason string) toolVerdict {
 
 func TestForkMetadata(t *testing.T) {
 	m := pluginRegistration().Metadata
-	if m.Name != "auto-mode-review" || m.Author != "Logan Russell" || m.GitHubRepository != "https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review" || !strings.Contains(m.Version, "-fork.") {
+	if m.Name != "auto-mode-review" || m.Author != "Logan Russell" || m.GitHubRepository != "https://github.com/Chaitanya-Keyal/cpa-plugin-auto-mode-review" || !strings.HasPrefix(m.Version, "0.3.0") {
 		t.Fatalf("unexpected fork metadata: %+v", m)
 	}
 	t.Logf("registered version: %s", m.Version)

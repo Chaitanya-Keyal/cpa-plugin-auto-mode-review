@@ -12,7 +12,8 @@ This is a fork of [lrussell887/cpa-plugin-auto-mode-review](https://github.com/l
 - runs one reviewer at a time, with 90 seconds for the whole review by default
 - skips the reviewer for tools whose verdict Claude Code ignores (`unreviewed_tools`)
 - uses a shorter built-in policy based on Claude Code's own auto mode defaults
-- tells the reviewer which text is a system notice or a message from another session, not the user's own words
+- tells the reviewer which text is a system notice, a conversation summary or a message from another session, not the user's own words
+- keeps the question that a short reply such as "yes" answers
 
 [ccp](https://github.com/Chaitanya-Keyal/cc-with-proxy), a Claude Code plugin, can send Claude Code's review requests to CPA with `proxy_reviews_auto_mode = true`. See [its setup section](https://github.com/Chaitanya-Keyal/cc-with-proxy#proxy-side-auto-mode-review).
 
@@ -76,7 +77,7 @@ Claude Code 2.1.354 can require a verdict for `Skill`, so the plugin reviews it 
 
 ### Review policy
 
-The [built-in prompt](policy.go) summarizes Claude Code 2.1.353's `claude auto-mode defaults`. The reviewer interprets `$defaults` against this baseline alongside the supplied `auto_mode` rules and permission context. It does not run Anthropic's classifier or automatically track new CLI defaults. Decisions depend on the reviewer model and the available transcript.
+The [built-in prompt](policy.go) summarizes Claude Code 2.1.353's `claude auto-mode defaults`, with the rules for CI retries, pull requests and server operations taken from 2.1.355. The reviewer interprets `$defaults` against this baseline alongside the supplied `auto_mode` rules and permission context. It does not run Anthropic's classifier or automatically track new CLI defaults. Decisions depend on the reviewer model and the available transcript.
 
 For example, signing an authorized commit with the configured Git signer is different from printing a private key. A task-related read outside the working directory is not automatically dangerous, and a session scratchpad is not all of `/tmp`. Review still covers every effect of a compound command. Explicit denials, disclosure of sensitive data to untrusted destinations and other hard denies cannot be waived by user approval.
 

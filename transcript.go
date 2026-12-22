@@ -15,10 +15,11 @@ var (
 )
 
 type transcriptLine struct {
-	text     string
-	size     int
-	fromUser bool
-	question bool
+	text        string
+	size        int
+	fromUser    bool
+	question    bool
+	intervening bool // intact non-human context, never an answer
 }
 
 func renderContext(raw json.RawMessage) string {
@@ -103,16 +104,32 @@ func messageLines(message claudeMessage, entryLimit, resultLimit int) []transcri
 			lines = append(lines, textLine(message.Role, block.Text, entryLimit))
 		case "tool_use":
 			var input any = block.Input
-			if rendered := encode(block.Input); utf8.RuneCountInString(rendered) > entryLimit {
+			rendered := encode(block.Input)
+			complete := utf8.RuneCountInString(rendered) <= entryLimit
+			if !complete {
 				input = clipped(rendered, entryLimit)
 			}
-			lines = append(lines, newLine(map[string]any{"assistant_tool_call": map[string]any{"name": block.Name, "input": input}}, false))
+			line := newLine(map[string]any{"assistant_tool_call": map[string]any{"name": block.Name, "input": input}}, false)
+			line.intervening = complete && message.Role == "assistant"
+			lines = append(lines, line)
 		case "tool_result":
-			lines = append(lines, newLine(map[string]string{"tool_result": clipped(contentText(block.Content), resultLimit)}, false))
+			text := contentText(block.Content)
+			line := newLine(map[string]string{"tool_result": clipped(text, resultLimit)}, false)
+			// contentText flattens lists and skips images. Only a single intact
+			// text result can be retained between a question and a reply.
+			var parts []contentBlock
+			single := len(block.Content) > 0 && block.Content[0] == '"' ||
+				json.Unmarshal(block.Content, &parts) == nil && len(parts) == 1 && parts[0].Type == "text"
+			line.intervening = single && message.Role == "user" && utf8.RuneCountInString(text) <= resultLimit && noticeEnd(strings.TrimSpace(text)) == ""
+			lines = append(lines, line)
 		case "compaction":
 			var summary string
 			_ = json.Unmarshal(block.Content, &summary)
 			lines = append(lines, newLine(map[string]string{"conversation_summary": clipped(summary, entryLimit)}, false))
+		case "thinking", "redacted_thinking":
+			// Not part of the visible conversation.
+		default:
+			lines = append(lines, transcriptLine{text: omissionMarker, size: len(omissionMarker) + 1})
 		}
 	}
 	return lines
@@ -123,27 +140,53 @@ func textLine(role, text string, limit int) transcriptLine {
 	trimmed := strings.TrimSpace(text)
 	if role != "user" {
 		line := newLine(map[string]string{role: clipped(text, limit)}, false)
-		line.question = strings.HasSuffix(trimmed, "?") && utf8.RuneCountInString(text) <= limit
+		// Recognize a bold question without changing the text sent for review.
+		for _, bold := range []string{"**", "__"} {
+			if inner, ok := strings.CutSuffix(trimmed, bold); ok && strings.Contains(inner, bold) {
+				trimmed = inner
+				break
+			}
+		}
+		line.question = strings.HasSuffix(trimmed, "?") && strings.Count(trimmed, "?") == 1 && utf8.RuneCountInString(text) <= limit
 		return line
 	}
+	if strings.HasPrefix(trimmed, "This session is being continued from a previous conversation that ran out of context.") {
+		return newLine(map[string]string{"conversation_summary": clipped(text, limit)}, false)
+	}
+	reminder := false
 	if end := noticeEnd(trimmed); end != "" {
 		role = "notice"
+		_, rest, found := strings.Cut(trimmed, end)
+		rest = strings.TrimSpace(rest)
+		// Claude Code may concatenate several system reminders in one block.
+		for end == "</system-reminder>" && noticeEnd(rest) == end {
+			_, rest, found = strings.Cut(rest, end)
+			rest = strings.TrimSpace(rest)
+		}
+		reminder = end == "</system-reminder>" && found && rest == ""
 		// Keep a possible correction in the user budget. A delimiter inside
 		// untrusted text is not proof the suffix came from a human.
-		if _, rest, found := strings.Cut(trimmed, end); found && strings.TrimSpace(rest) != "" {
+		if found && rest != "" {
 			role = "mixed_notice_and_user_text"
 		}
 	}
 	if runes := []rune(text); len(runes) > limit {
 		text = string(runes[:limit/2]) + " [middle truncated] " + string(runes[len(runes)-(limit-limit/2):])
+		reminder = false
 	}
-	return newLine(map[string]string{role: text}, role != "notice")
+	line := newLine(map[string]string{role: text}, role != "notice")
+	line.intervening = reminder
+	return line
 }
 
 func noticeEnd(text string) string {
 	switch {
 	case strings.HasPrefix(text, "<system-reminder>"), strings.HasPrefix(text, "<system-reminder "):
 		return "</system-reminder>"
+	case strings.HasPrefix(text, "<teammate-message>"), strings.HasPrefix(text, "<teammate-message "):
+		return "</teammate-message>"
+	case strings.HasPrefix(text, "<task-notification>"), strings.HasPrefix(text, "<task-notification "):
+		return "</task-notification>"
 	case strings.HasPrefix(text, "Another Claude session sent a message:\n<cross-session-message"),
 		strings.HasPrefix(text, "<cross-session-message "):
 		return "</cross-session-message>"
@@ -188,13 +231,24 @@ func linesWithinBudget(opening, later []transcriptLine, budget int) []string {
 		userCost += later[i].size + markerSize
 		kept[i] = true
 	}
-	// A reply like "yes" loses its scope without the question. Spend only the unused
-	// user share on adjacent questions, never displacing a later user correction.
+	// Keep the question plus up to four intact tool or reminder entries as context.
+	// Never displace a later user correction or splice across a gap.
 	for i := len(later) - 1; i > 0; i-- {
-		if kept[i] && later[i].fromUser && later[i-1].question && userCost+later[i-1].size <= forLater/2 {
-			kept[i-1] = true
-			userCost += later[i-1].size
+		if !kept[i] || !later[i].fromUser {
+			continue
 		}
+		j := i - 1
+		for j > 0 && i-j <= 4 && later[j].intervening {
+			j--
+		}
+		cost := totalSize(later[j:i])
+		if !later[j].question || userCost+cost > forLater/2 {
+			continue
+		}
+		for k := j; k < i; k++ {
+			kept[k] = true
+		}
+		userCost += cost
 	}
 	newestStart, restCost := len(later), 0
 	for i := len(later) - 1; i >= 0; i-- {
